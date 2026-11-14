@@ -764,8 +764,15 @@ async fn run_interactive_surface(
             auth_panel_rx: &mut auth_panel_rx,
             headless_done: &mut headless_done,
         };
-        let exit_requested =
-            run_onboarding_phase(&task, &mut session, &mut view, &mut drive).await?;
+        // The onboarding pane takes no mouse input; tracking would swallow the terminal's own
+        // right-click paste and text selection on the key prompt.
+        let mouse_was_active = crate::mouse_tracking::active();
+        crate::mouse_tracking::disable(&mut std::io::stdout())?;
+        let exit_requested = run_onboarding_phase(&task, &mut session, &mut view, &mut drive).await;
+        if mouse_was_active {
+            crate::mouse_tracking::enable(&mut std::io::stdout())?;
+        }
+        let exit_requested = exit_requested?;
         if exit_requested {
             // The exit deadline is armed from the moment the run decides to leave: no cleanup below
             // may block past it.

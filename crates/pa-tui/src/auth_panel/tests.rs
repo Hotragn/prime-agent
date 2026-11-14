@@ -158,9 +158,8 @@ fn the_paste_prompt_submits_the_typed_value() {
     );
     // The paste-only panel keeps its own hint row; the auth-actions row rides only under a
     // shown URL block (pinned by the URL block's tests below).
-    assert!(rows
-        .iter()
-        .any(|row| row.contains("Enter submit  Esc cancel")));
+    let hints = format!("Enter submit  Esc cancel  {}", super::render::PASTE_HINT);
+    assert!(rows.iter().any(|row| row.contains(&hints)));
     for character in "  sk-live  ".chars() {
         panel.handle_key(character.to_string().as_str(), &kb(), &mut sink());
     }

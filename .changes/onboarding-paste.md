@@ -1,0 +1,1 @@
+- Right-click paste and text selection work again on the first-run sign-in screen, and the key prompt shows the terminal paste shortcut.

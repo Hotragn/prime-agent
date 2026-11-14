@@ -10,6 +10,12 @@ use super::{
     PASTE_PLACEHOLDER, PREFERRED_VISIBLE_TEAMS, TEAM_SEARCH_PLACEHOLDER, TOKEN_PLACEHOLDER,
 };
 
+pub(super) const PASTE_HINT: &str = if cfg!(target_os = "macos") {
+    "Cmd+V paste"
+} else {
+    "Ctrl+Shift+V paste"
+};
+
 impl AuthPanel {
     /// The panel's rendered rows: the session's dock opens with the rule and the muted one-space
     /// title; the content is the blank `startContent` row, the progress block, the URL block,
@@ -215,6 +221,8 @@ impl AuthPanel {
                     let hints = [
                         key_hint(kb, &["tui.select.confirm"], "submit"),
                         key_hint(kb, &["tui.select.cancel"], "cancel"),
+                        // The terminal's own paste, which arrives as a bracketed paste.
+                        Some(PASTE_HINT.to_string()),
                     ]
                     .into_iter()
                     .flatten()
