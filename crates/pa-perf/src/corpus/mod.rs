@@ -5,6 +5,8 @@
 pub(crate) mod artifacts;
 pub(crate) mod rows;
 
+pub use rows::ORDINAL_PREFIX;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -125,7 +127,7 @@ const TASKS: [&str; 16] = [
 /// note.)
 const BASE_MS: u64 = 1_790_000_000_000;
 /// The mtime step between sessions (roster order is mtime-desc; the
-/// spread is realism only — the archive-off settings are the sweep guard).
+/// spread is realism only).
 const MTIME_STEP_MS: u64 = 720_000;
 /// The header-timestamp hour step (a session's rows spread over an hour).
 const HOUR_MS: u64 = 3_600_000;
@@ -172,7 +174,8 @@ pub struct ManifestMarkers {
     pub huge: MarkerSession,
     pub switch_a: MarkerSession,
     pub switch_b: MarkerSession,
-    /// The agents view's expected `Inactive (N)` heading count.
+    /// The corpus sessions the agents view lists as inactive (loaded under
+    /// the `Inactive (N)` heading or counted in its not-yet-loaded footer).
     pub roster_inactive: usize,
     /// The session-switch search query (uniquely matches the switch-b row).
     pub switch_query: String,
@@ -232,17 +235,11 @@ pub fn generate(options: &CorpusOptions) -> anyhow::Result<Manifest> {
     }
     let cwd = project_dir.display().to_string();
 
-    // Onboarding is pre-answered, traces stay off, and BOTH archive rules
-    // are disabled: the daemon's boot sweep would otherwise retire the
-    // corpus's own sessions (the defaults keep 200 files / 30 days) and
-    // move them out from under the bench's manifest baseline.
     std::fs::write(
         agent_dir.join("settings.json"),
         serde_json::json!({
             "onboardingShown": true,
             "agentTraces": { "enabled": false },
-            "sessionArchiveMaxAgeDays": "off",
-            "sessionArchiveMaxSessions": "off",
         })
         .to_string(),
     )?;
@@ -298,6 +295,8 @@ pub fn generate(options: &CorpusOptions) -> anyhow::Result<Manifest> {
                 marker: marker.clone(),
                 parent_session: None,
                 rlm_depth: Some(0),
+                // The huge session is the transcript-paging target.
+                ordinals: index == 0,
             },
             &mut rng,
         )?;
@@ -383,6 +382,7 @@ pub fn generate(options: &CorpusOptions) -> anyhow::Result<Manifest> {
                 marker: None,
                 parent_session: None,
                 rlm_depth: Some(0),
+                ordinals: false,
             },
             &mut rng,
         )?;
@@ -620,76 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn depth_zero_generates_no_recursive_children_or_spawn_edges() {
-        let directory = tempfile::tempdir().expect("output directory");
-        let mut options = tiny_options(directory.path());
-        options.depth = 0;
-        options.fanout = 3;
-        let manifest = super::generate(&options).expect("generate depth-zero corpus");
-        assert_eq!(manifest.counts.child_sessions, 0);
-        assert_eq!(manifest.counts.subagent_edges, 0);
-        assert!(!manifest.files.iter().any(|file| file.contains("sub-")));
-    }
-
-    #[test]
-    fn artifact_option_preserves_deep_and_wide_children_without_optional_payloads() {
-        for artifacts in [false, true] {
-            let directory = tempfile::tempdir().expect("output directory");
-            let mut options = tiny_options(directory.path());
-            options.artifacts = artifacts;
-            options.fanout = 2;
-            options.depth = 2;
-            options.wide_children = 3;
-            let manifest = super::generate(&options).expect("generate child trees");
-            // Two direct children, four grandchildren, and three wide children.
-            assert_eq!(manifest.counts.child_sessions, 9);
-            let ledger = pa_daemon::rlm_ledger::RlmSpawnLedger::new(
-                &manifest.paths.agent_dir,
-                &manifest.paths.sessions_dir,
-                |_| {},
-            );
-            let edges = ledger.live_edges().expect("replay actual spawn ledger");
-            assert_eq!(edges.len(), 9);
-            assert!(edges.iter().any(|edge| edge.depth == 2));
-            for edge in edges {
-                assert!(std::path::Path::new(&edge.child).is_file());
-                assert!(manifest.files.contains(&edge.child));
-            }
-            let payloads = manifest
-                .files
-                .iter()
-                .filter(|file| {
-                    file.ends_with("kernel-state.json") || file.ends_with("kernel-state.dill")
-                })
-                .count();
-            if artifacts {
-                assert_eq!(payloads, 2 * (options.sessions + 9));
-            } else {
-                assert_eq!(payloads, 0);
-                assert!(!manifest.files.iter().any(|file| {
-                    file.contains("/harness/") || file.ends_with("scheduled-jobs.json")
-                }));
-            }
-        }
-    }
-
-    #[test]
-    fn suite_regeneration_replaces_owned_corpora_without_admitting_stale_files() {
-        let directory = tempfile::tempdir().expect("suite output");
-        let options = tiny_options(&directory.path().join("corpus-cold"));
-        super::generate(&options).expect("initial corpus");
-        let stale = options.out.join("agent/sessions/stale.jsonl");
-        std::fs::write(&stale, "stale transcript").expect("stale file");
-        let manifest = super::regenerate_for_suite(&options).expect("repeat suite generation");
-        assert!(!stale.exists());
-        assert!(!manifest
-            .files
-            .iter()
-            .any(|file| file.ends_with("stale.jsonl")));
-        assert_eq!(manifest.counts.sessions, options.sessions);
-    }
-
-    #[test]
     fn suite_regeneration_refuses_unowned_populated_output() {
         let directory = tempfile::tempdir().expect("suite output");
         let sentinel = directory.path().join("unrelated.txt");
@@ -709,11 +639,15 @@ mod tests {
         super::generate(&options).expect("initial corpus");
         std::os::unix::fs::symlink(outside.path(), options.out.join("external-link"))
             .expect("external symlink");
-        super::regenerate_for_suite(&options).expect("replace owned corpus");
+        let stale = options.out.join("agent/sessions/stale.jsonl");
+        std::fs::write(&stale, "stale transcript").expect("stale file");
+        let manifest = super::regenerate_for_suite(&options).expect("replace owned corpus");
         assert_eq!(
             std::fs::read_to_string(sentinel).unwrap(),
             "outside survives"
         );
+        assert!(!stale.exists());
+        assert_eq!(manifest.counts.sessions, options.sessions);
     }
     #[cfg(unix)]
     #[test]

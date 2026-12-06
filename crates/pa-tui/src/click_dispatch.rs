@@ -39,17 +39,23 @@ impl SessionUi {
 
     /// Fire the click recorded at the press: a release after a drag never
     /// fires, and the release must land on the pressed target's own row.
-    pub(crate) fn dispatch_plain_click(&mut self, view: &mut AgentView, row: usize) {
+    /// Returns `true` when an interactive click target ran.
+    pub(crate) fn dispatch_plain_click(&mut self, view: &mut AgentView, row: usize) -> bool {
         let Some(pressed) = self.pressed_click.take() else {
-            return;
+            return false;
         };
         if self.left_mouse_dragged || pressed.row != row {
-            return;
+            return false;
         }
         match pressed.action {
             ClickAction::ToggleCardExpansion(entry) => {
                 self.track_click("transcript");
                 view.toggle_card_expansion(entry);
+                self.dirty = true;
+            }
+            ClickAction::ToggleEditDiffs(entry) => {
+                self.track_click("transcript");
+                view.toggle_edit_diffs(entry);
                 self.dirty = true;
             }
             ClickAction::PlaceCaret {
@@ -62,22 +68,26 @@ impl SessionUi {
                 self.dirty = true;
             }
             ClickAction::SelectModelRow(position) => {
-                if let Some(picker) = view.model_picker.as_mut() {
+                if let Some(crate::view::Overlay::ModelPicker(picker)) = view.overlay.as_mut() {
                     self.track_click("picker");
                     picker.select_filtered(position);
                     self.dirty = true;
                 }
             }
             ClickAction::SelectChoiceRow(position) => {
-                if let Some(picker) = view.choice_picker.as_mut() {
+                if let Some(crate::view::Overlay::ChoicePicker(picker)) = view.overlay.as_mut() {
                     self.track_click("picker");
                     picker.select_position(position);
                     self.dirty = true;
                 }
             }
+            // An open panel keeps the frame: replacing it from the dock would skip its own close
+            // (a login flow's cancel, a parked model sign-in).
             ClickAction::OpenDockGroup(group) => {
-                self.track_click("dock");
-                self.open_dock_group_from_click(group, view);
+                if view.overlay.is_none() {
+                    self.track_click("dock");
+                    self.open_dock_group_from_click(group, view);
+                }
             }
             ClickAction::OpenAgentsView => {
                 // The click keeps the LEFT ARROW's contract — the pane
@@ -89,6 +99,7 @@ impl SessionUi {
                 }
             }
         }
+        true
     }
 
     /// Cycle the conversation detail and save it as the `chatDetail`

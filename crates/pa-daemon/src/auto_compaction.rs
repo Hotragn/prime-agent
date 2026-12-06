@@ -9,17 +9,22 @@ use serde_json::Value;
 
 use crate::agent_engine::AgentSessionEngine;
 use crate::engine::EngineEvent;
-use pa_core::session_engine::compact_session::CompactOutcome;
+use pa_core::session_engine::compact_session::{CompactOutcome, CompactSkip};
 use pa_core::session_engine::messages::{CompactionOutcomeKind, CompactionOutcomeReason};
 
 /// The outcome of one turn-boundary threshold check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoCompactionRun {
-    /// No threshold crossing (the common turn): nothing ran, nothing fired.
+    /// No threshold crossing (or unchanged history after a prior `TooShort`
+    /// skip): nothing ran, nothing fired.
     NotDue,
-    /// The check fired and a compaction ran (success, skip, or failure —
-    /// the `compaction_start`/`compaction_end` pair went out either way).
+    /// The check fired and failed (or skipped as already compacted); later
+    /// in-run threshold checks stay suppressed until the next prompt run.
     Ran,
+    /// The check skipped because the transcript is still too short to compact:
+    /// threshold checks stay armed so later transcript growth in the same run
+    /// can retry, while unchanged history is suppressed.
+    TooShort,
     /// A summary committed and the retained context replaced the old context.
     Compacted,
     /// The emit callback cancelled the run (an aborted turn): the caller
@@ -29,15 +34,31 @@ pub(crate) enum AutoCompactionRun {
 
 impl AutoCompactionRun {
     /// Whether in-run threshold checks stay armed after this boundary
-    /// outcome: a summary attempt that failed to commit suppresses the
-    /// rest of the run's checks; a committed summary and a plain
-    /// not-due recheck keep them armed.
+    /// outcome: a failed summary suppresses the rest of the run's checks;
+    /// a committed summary, a plain not-due recheck, and a recoverable
+    /// `TooShort` skip keep them armed.
     pub(crate) fn continues_threshold_checks(self) -> bool {
         !matches!(self, Self::Ran)
     }
 }
 
 impl AgentSessionEngine {
+    /// Current `(leaf_id, live_message_count)` snapshot used to detect whether
+    /// the transcript grew after a recoverable `TooShort` skip without forcing
+    /// full history hydration on windowed file-backed sessions.
+    fn compaction_transcript_snapshot(&self) -> Option<(Option<String>, usize)> {
+        let engine = self.session.blocking_lock().clone()?;
+        Some(self.runtime.block_on(async {
+            let leaf_id = {
+                let persistence = engine.session.shared_persistence();
+                let guard = persistence.lock().await;
+                guard.get_leaf_id().map(str::to_string)
+            };
+            let live_messages = engine.session.agent().state().await.messages.len();
+            (leaf_id, live_messages)
+        }))
+    }
+
     /// The TS `_checkCompaction` threshold arm at a turn boundary: check the context against
     /// the reserve headroom; when crossed, run one compaction with the `threshold` event
     /// pair, persisting and broadcasting exactly like the `/compact` flow.
@@ -72,19 +93,25 @@ impl AgentSessionEngine {
         if !due {
             return AutoCompactionRun::NotDue;
         }
-        // TS `_runAutoCompaction` emits the start event before the
-        // summarizer runs, so attached surfaces see the loader.
-        if !emit(EngineEvent::CompactionStart {
-            event: crate::compaction::compaction_start_event("threshold", None),
-        }) {
-            return AutoCompactionRun::Cancelled;
+        // If a prior check skipped as `TooShort` at this exact transcript
+        // state, suppress redundant retries until history grows. Read only
+        // `get_leaf_id()` (safe on windowed/unhydrated sessions) plus the live
+        // loop message count — never `get_all_entries()`, which requires full
+        // history hydration.
+        let current_snapshot = self.compaction_transcript_snapshot();
+        if let Some(snapshot) = &current_snapshot {
+            let mut recorded = self
+                .too_short_skip_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if recorded.as_ref() == Some(snapshot) {
+                return AutoCompactionRun::NotDue;
+            }
+            *recorded = None;
         }
-        pa_core::session_engine::compaction_trace::trace(
-            "auto.threshold_start_emitted",
-            &serde_json::Value::Null,
-        );
         // TS assigns `_autoCompactionAbortController` for the run's duration: an
         // `abort_compaction` command lands in the slot and cancels the in-flight summarizer.
+        // The slot is set before the start event, so an abort sent on that event lands.
         let controller = std::sync::Arc::new(AbortController::new());
         let signal = controller.signal();
         {
@@ -93,7 +120,19 @@ impl AgentSessionEngine {
                 .lock()
                 .expect("auto compaction abort lock") = Some(std::sync::Arc::clone(&controller));
         }
-        let api_key = self.resolve_request_api_key(&model);
+        // TS `_runAutoCompaction` emits the start event before the
+        // summarizer runs, so attached surfaces see the loader.
+        if !emit(EngineEvent::CompactionStart {
+            event: crate::compaction::compaction_start_event("threshold", None),
+        }) {
+            self.clear_auto_compaction_abort(&controller);
+            return AutoCompactionRun::Cancelled;
+        }
+        pa_core::session_engine::compaction_trace::trace(
+            "auto.threshold_start_emitted",
+            &serde_json::Value::Null,
+        );
+        let (model, api_key) = self.resolve_request_target(model);
         // The lock covers the clone only; the summarizer call below must not ride it.
         let engine = self.session.blocking_lock().clone();
         let Some(engine) = engine else {
@@ -101,41 +140,35 @@ impl AgentSessionEngine {
             return AutoCompactionRun::NotDue;
         };
         let outcome = {
-            // The abort race drops the summarizer request in flight; the
-            // signal also lands the pre-commit check inside the compaction.
-            let compact = async {
-                engine
-                    .session
-                    .compact(None, &model, api_key, Some(&signal))
-                    .await
-            };
-            let outcome = self
-                .runtime
-                .block_on(pa_agent::abort::race_with_abort(compact, &signal));
+            // The signal drops the summarizer request in flight and lands the
+            // pre-commit check; a committed compaction finishes.
+            let outcome =
+                self.runtime
+                    .block_on(engine.session.compact(None, &model, api_key, Some(&signal)));
             self.clear_auto_compaction_abort(&controller);
             outcome
         };
         pa_core::session_engine::compaction_trace::trace(
             "auto.compact_returned",
             &(match &outcome {
-                Ok(Ok(CompactOutcome::Ran(_))) => {
+                Ok(CompactOutcome::Ran(_)) => {
                     serde_json::json!({ "outcome": "ran" })
                 }
-                Ok(Ok(CompactOutcome::Skipped(_))) => {
+                Ok(CompactOutcome::Skipped(_)) => {
                     serde_json::json!({ "outcome": "skipped" })
                 }
-                // The abort marker (from either layer) is checked before the
-                // generic failure, so a cancelled run traces "cancelled".
-                Ok(Err(error)) | Err(error) if pa_agent::abort::is_abort_error(error) => {
+                // The abort marker is checked before the generic failure, so a
+                // cancelled run traces "cancelled".
+                Err(error) if pa_agent::abort::is_abort_error(error) => {
                     serde_json::json!({ "outcome": "cancelled" })
                 }
-                Ok(Err(_)) | Err(_) => {
+                Err(_) => {
                     serde_json::json!({ "outcome": "failed" })
                 }
             }),
         );
         match &outcome {
-            Ok(Ok(CompactOutcome::Ran(run))) => {
+            Ok(CompactOutcome::Ran(run)) => {
                 // The post-compaction kernel notice goes out before the settled end (TS
                 // `_syncKernelStateAfterCompaction`): its `message_start`/`message_end` pair
                 // precedes `compaction_end`.
@@ -179,7 +212,7 @@ impl AgentSessionEngine {
             }
             // A skip consumed the check (TS `CompactionSkippedError`): the disclosure row
             // goes out with its message pair, then the end event carries the warning.
-            Ok(Ok(CompactOutcome::Skipped(message))) => {
+            Ok(CompactOutcome::Skipped(message)) => {
                 if !self.emit_unsuccessful_compaction(
                     CompactionOutcomeReason::Threshold,
                     CompactionOutcomeKind::Skipped,
@@ -190,10 +223,10 @@ impl AgentSessionEngine {
                     return AutoCompactionRun::Cancelled;
                 }
             }
-            // An abort from either layer — the race dropped the in-flight summarizer request,
-            // or the pre-commit signal check fired (TS `_runAutoCompaction`'s aborted arm,
-            // checked before the skip and failure arms).
-            Ok(Err(error)) | Err(error) if pa_agent::abort::is_abort_error(error) => {
+            // An abort before the commit — the dropped summarizer request or the pre-commit
+            // signal check (TS `_runAutoCompaction`'s aborted arm, checked before the skip
+            // and failure arms).
+            Err(error) if pa_agent::abort::is_abort_error(error) => {
                 if !self.emit_unsuccessful_compaction(
                     CompactionOutcomeReason::Threshold,
                     CompactionOutcomeKind::Cancelled,
@@ -206,7 +239,7 @@ impl AgentSessionEngine {
             }
             // A failed run persists the disclosure row and emits the `compaction_end` failure
             // (TS `_endCompactionUnsuccessfully`: automatic failures carry no `errorSeverity`).
-            Ok(Err(error)) | Err(error) => {
+            Err(error) => {
                 if !self.emit_unsuccessful_compaction(
                     CompactionOutcomeReason::Threshold,
                     CompactionOutcomeKind::Failed,
@@ -218,10 +251,25 @@ impl AgentSessionEngine {
                 }
             }
         }
-        if matches!(outcome, Ok(Ok(CompactOutcome::Ran(_)))) {
-            AutoCompactionRun::Compacted
-        } else {
-            AutoCompactionRun::Ran
+        match outcome {
+            Ok(CompactOutcome::Ran(_)) => {
+                *self
+                    .too_short_skip_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                AutoCompactionRun::Compacted
+            }
+            Ok(CompactOutcome::Skipped(message))
+                if message == CompactSkip::TooShort.user_message() =>
+            {
+                let post_skip_snapshot = self.compaction_transcript_snapshot();
+                *self
+                    .too_short_skip_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = post_skip_snapshot;
+                AutoCompactionRun::TooShort
+            }
+            _ => AutoCompactionRun::Ran,
         }
     }
 }

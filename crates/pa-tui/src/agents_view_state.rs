@@ -2,7 +2,7 @@
 //! catalog into unified records, then section grouping, search, and the row/layout shapes the
 //! view renders. Pure functions on JSON summaries; the view module owns input and painting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pa_types::daemon::agent_roster::AgentRosterStatus;
 use serde_json::Value;
@@ -135,16 +135,17 @@ fn saved_aliases(saved: &Value) -> Vec<String> {
     aliases
 }
 
-/// The SESSION column's width cap (TS `Math.min(28, ...)`, which `build_layout` mirrors): the
-/// widest the name column ever renders.
-const SESSION_NAME_COLUMN_MAX_CELLS: usize = 28;
+/// The SESSION column's width cap (TS `Math.min(28, ...)` originally; widened for the agents
+/// view's machine rows, whose chip-prefixed names — `⚙` machine children — cut off at 28
+/// cells): the widest the name column ever renders.
+const SESSION_NAME_COLUMN_MAX_CELLS: usize = 40;
 
 /// The widest title the SESSION column renders: the column cap minus the two cells every agent
 /// row spends on its icon and gap.
 const SESSION_TITLE_MAX_CELLS: usize = SESSION_NAME_COLUMN_MAX_CELLS - 2;
 
 /// The picker's name target: the SESSION column's own title, clipped at the column's own cap;
-/// the TS transcript corpus (`allMessagesText`) stays excluded.
+/// transcript text stays excluded.
 fn session_search_name(summary: &Value) -> String {
     truncate_text(&session_title(summary), SESSION_TITLE_MAX_CELLS)
 }
@@ -473,6 +474,29 @@ pub fn filter_unified_sessions(
     records: &[UnifiedRecord],
     query: &ParsedSearchQuery,
 ) -> Vec<UnifiedRecord> {
+    retain_hits_with_ancestors(records, |record| {
+        score_search(&record_search_text(record), query)
+    })
+}
+
+/// Keep the records whose durable session id is in `session_ids` (a message-text search's hits)
+/// plus every ancestor. Every hit scores alike, so hits order by recency.
+#[must_use]
+pub(crate) fn filter_by_session_ids(
+    records: &[UnifiedRecord],
+    session_ids: &HashSet<String>,
+) -> Vec<UnifiedRecord> {
+    retain_hits_with_ancestors(records, |record| {
+        session_ids
+            .contains(&record_search_text(record).id)
+            .then_some(0.0)
+    })
+}
+
+fn retain_hits_with_ancestors(
+    records: &[UnifiedRecord],
+    score: impl Fn(&UnifiedRecord) -> Option<f64>,
+) -> Vec<UnifiedRecord> {
     let by_alias: HashMap<&str, usize> = records
         .iter()
         .enumerate()
@@ -488,7 +512,7 @@ pub fn filter_unified_sessions(
     for index in 0..records.len() {
         // Every directly matching record carries its score, even one
         // already retained as an ancestor of an earlier hit.
-        let Some(score) = score_search(&record_search_text(&records[index]), query) else {
+        let Some(score) = score(&records[index]) else {
             continue;
         };
         scores[index] = Some(score);
@@ -632,9 +656,16 @@ pub fn build_layout(rows: &[crate::agents_view_forest::AgentsViewRow], width: us
         .iter()
         .filter(|row| row.kind != crate::agents_view_forest::RowKind::Code)
         .collect();
+    let cost = |row: &crate::agents_view_forest::AgentsViewRow| {
+        if row.kind == crate::agents_view_forest::RowKind::PersistentShell {
+            "-".to_string()
+        } else {
+            format!("${:.2}", row.cost)
+        }
+    };
     let cost_width = rows
         .iter()
-        .map(|row| str_width(&format!("${:.2}", row.cost)))
+        .map(|row| str_width(&cost(row)))
         .max()
         .unwrap_or(0)
         .max(4);
@@ -652,7 +683,11 @@ pub fn build_layout(rows: &[crate::agents_view_forest::AgentsViewRow], width: us
         .max()
         .unwrap_or(0)
         .max(12);
-    let model_width = desired_model.min(32).min(available.saturating_sub(12));
+    let model_width = desired_model.min(
+        available
+            .saturating_sub(SESSION_NAME_COLUMN_MAX_CELLS)
+            .max(available / 2),
+    );
     let name_width = (available.saturating_sub(model_width)).min(SESSION_NAME_COLUMN_MAX_CELLS);
     let detail_line = |cost: &str, age: &str| {
         format!(
@@ -668,12 +703,7 @@ pub fn build_layout(rows: &[crate::agents_view_forest::AgentsViewRow], width: us
     headings.push(detail_line("Cost", "Age"));
     let details = rows
         .iter()
-        .map(|row| {
-            (
-                row.identity.clone(),
-                detail_line(&format!("${:.2}", row.cost), &row.age),
-            )
-        })
+        .map(|row| (row.identity.clone(), detail_line(&cost(row), &row.age)))
         .collect();
     RowLayout {
         legend: table_cell(&headings.join("  "), width),
@@ -856,6 +886,7 @@ mod tests {
             &std::collections::HashSet::default(),
             &std::collections::HashSet::default(),
             &std::collections::HashMap::default(),
+            &crate::agents_view_forest::ActivityCounts::default(),
             None,
         );
         assert_eq!(rows[0].section, Section::Running);
@@ -1037,6 +1068,7 @@ mod tests {
                 "sessionId": "s1",
                 "lifecycle": "live",
                 "usage": { "cost": 1.5 },
+                "totalUsage": { "cost": 1.5 },
             }),
         )];
         let records = reconcile_unified_sessions(&roster, &[], None);
@@ -1046,6 +1078,7 @@ mod tests {
             &std::collections::HashSet::default(),
             &std::collections::HashSet::default(),
             &std::collections::HashMap::default(),
+            &crate::agents_view_forest::ActivityCounts::default(),
             None,
         );
         let layout = build_layout(&rows, 120);
@@ -1092,6 +1125,7 @@ mod tests {
             &std::collections::HashSet::default(),
             &std::collections::HashSet::default(),
             &std::collections::HashMap::default(),
+            &crate::agents_view_forest::ActivityCounts::default(),
             None,
         );
         let age = rows

@@ -493,7 +493,7 @@ fn the_kernel_runs_in_the_client_launch_env() {
 #[cfg(target_os = "linux")] // /proc/<pid>/environ
 #[tokio::test]
 async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
-    use pa_core::session_engine::rlm_host::{RlmSpawnRequest, RlmSubagentHost};
+    use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
     use pa_daemon::rlm_children::{ParentIdentity, SupervisorChildSessions};
     use pa_daemon::supervisor_link::SupervisorLink;
 
@@ -525,6 +525,9 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
             agent_dir.clone(),
             /*telemetry_disabled*/ true,
         )),
+        // This process stands in for the parent and has no worker token;
+        // this fixture reads the child's env, not authenticated roster joins.
+        String::new(),
     );
     children.set_identity(ParentIdentity {
         rlm_depth: 0,
@@ -535,6 +538,7 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
         session_file: Some(agent_dir.join("parent.jsonl").to_string_lossy().to_string()),
         thinking: None,
         child_script: Some(script.to_string_lossy().to_string()),
+        refine_child: false,
     });
     let handle = children
         .spawn(RlmSpawnRequest {
@@ -542,7 +546,10 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
             name: Some("worker-a".to_string()),
             model: None,
             thinking: None,
+            cwd: None,
+            kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
+            factory: None,
         })
         .await
         .expect("spawn");

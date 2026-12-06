@@ -2,6 +2,7 @@
 //! goal continuation), the stale boundary-request drop, and the
 //! auto-compaction abort clear.
 use super::{AbortController, AgentSessionEngine, BoundaryRun, EngineEvent, Value};
+use crate::engine::SessionEngine as _;
 
 impl AgentSessionEngine {
     /// Clear the automatic-compaction abort slot when `controller`'s run
@@ -59,8 +60,7 @@ impl AgentSessionEngine {
                 return BoundaryRun::Proceed;
             }
         };
-        let api_key = self.resolve_request_api_key(&model);
-        let global_harness_dir = self.config.agent_dir.clone();
+        let (model, api_key) = self.resolve_request_target(model);
         // The start event goes out before the summarizer runs, carrying the
         // pending instructions.
         let scheduled = {
@@ -72,19 +72,10 @@ impl AgentSessionEngine {
                 None => None,
             }
         };
-        if let Some(pending) = scheduled {
-            if !emit(EngineEvent::CompactionStart {
-                event: crate::compaction::compaction_start_event(
-                    "requested",
-                    pending.instructions.as_deref(),
-                ),
-            }) {
-                return BoundaryRun::Cancelled;
-            }
-        }
         // The requested run owns the abort slot for its duration: an
         // `abort_compaction` lands in the slot and cancels the in-flight
-        // summarizer.
+        // summarizer. The slot is set before the start event, so an abort
+        // sent on that event lands.
         let controller = std::sync::Arc::new(AbortController::new());
         let signal = controller.signal();
         {
@@ -93,28 +84,67 @@ impl AgentSessionEngine {
                 .lock()
                 .expect("auto compaction abort lock") = Some(std::sync::Arc::clone(&controller));
         }
-        let consumption = {
-            let guard = self.session.blocking_lock();
-            let Some(engine) = guard.as_deref() else {
+        if let Some(pending) = scheduled {
+            if !emit(EngineEvent::CompactionStart {
+                event: crate::compaction::compaction_start_event(
+                    "requested",
+                    pending.instructions.as_deref(),
+                ),
+            }) {
+                self.clear_auto_compaction_abort(&controller);
+                return BoundaryRun::Cancelled;
+            }
+        }
+        let compaction = {
+            let engine = self.session.blocking_lock().clone();
+            let Some(engine) = engine else {
                 self.clear_auto_compaction_abort(&controller);
                 return BoundaryRun::Proceed;
             };
             let consumed = self.runtime.block_on(async {
                 engine
-                    .consume_turn_boundary_requests(
-                        &model,
-                        api_key,
-                        global_harness_dir,
-                        Some(&signal),
-                    )
+                    .consume_pending_compaction(&model, api_key, Some(&signal))
                     .await
             });
             self.clear_auto_compaction_abort(&controller);
             consumed
         };
+        // The kernel's scheduled `refine.run` consumes here: the pending
+        // refinement is the refinement child's, so the boundary spawns it
+        // (fire-and-wake) — the session lock and the compaction flight are
+        // never held; the child's proposal applies when it settles.
+        {
+            let guard = self.session.blocking_lock();
+            let pending = match guard.as_deref() {
+                Some(engine) => self
+                    .runtime
+                    .block_on(async { engine.turn_boundary.take_refine().await }),
+                None => None,
+            };
+            drop(guard);
+            if let Some(pending) = pending {
+                let options = pa_core::session_engine::refine::RefineOptions {
+                    global: pending.global,
+                    instructions: pending.instructions,
+                    rollback_id: None,
+                };
+                if let Err(error) = self.spawn_refinement_child(
+                    options,
+                    pa_core::session_engine::refine::RefinementSource::SelfRefine,
+                ) {
+                    eprintln!("pa-daemon: the requested refinement failed: {error:#}");
+                    if !emit(EngineEvent::RefineFailed {
+                        error: format!("{error:#}"),
+                        source: pa_core::session_engine::refine::RefinementSource::SelfRefine,
+                    }) {
+                        return BoundaryRun::Cancelled;
+                    }
+                }
+            }
+        }
         let mut stopped_for_compaction = false;
         let mut compacted = false;
-        match consumption.compaction {
+        match compaction {
             Some(Ok(pa_core::session_engine::compact_session::CompactOutcome::Ran(run))) => {
                 // The post-compaction kernel notice goes out before the settled end;
                 // its pair precedes `compaction_end`.
@@ -194,39 +224,77 @@ impl AgentSessionEngine {
             }
             None => {}
         }
-        match consumption.refinement {
-            Some(Ok(refinement)) => {
-                if refinement.applied_edits.iter().any(|edit| edit.applied) {
-                    let notice = pa_core::session_engine::refine::create_refinement_notice_message(
-                        &refinement,
-                        pa_core::session_engine::refine::RefinementSource::SelfRefine,
-                    );
-                    if !emit(EngineEvent::CustomMessage(
-                        crate::session_commands::custom_message_value(&notice),
-                    )) {
-                        return BoundaryRun::Cancelled;
-                    }
-                }
-                if let Ok(result) = serde_json::to_value(&refinement) {
-                    if !emit(EngineEvent::RefineComplete { result }) {
-                        return BoundaryRun::Cancelled;
-                    }
-                }
-            }
-            Some(Err(error)) => {
-                eprintln!("pa-daemon: requested refinement failed: {error:#}");
-                if !emit(EngineEvent::RefineFailed {
-                    error: format!("{error:#}"),
-                }) {
-                    return BoundaryRun::Cancelled;
-                }
-            }
-            None => {}
-        }
+
         if stopped_for_compaction {
             BoundaryRun::StoppedForCompaction { compacted }
         } else {
             BoundaryRun::Proceed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_engine::tests::{admit, faux_engine_with_settings};
+    use crate::agent_engine::FAUX_TEST_LOCK;
+    use pa_core::session_engine::turn_boundary::PendingRefine;
+    use serde_json::json;
+
+    #[test]
+    fn a_requested_refinement_without_children_refuses_visibly() {
+        // The fire-and-wake contract: the boundary's pending refinement is
+        // the refinement child's spawn — a standalone engine (no child
+        // runtime) refuses visibly; the apply never runs inline here.
+        let _faux = FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (engine, _dir) =
+            faux_engine_with_settings(&json!({"responses": [{"text": "seed reply"}]}), 1);
+        admit(&engine, "seed turn".to_string(), &mut Vec::new());
+        {
+            let guard = engine.session.blocking_lock();
+            let session = guard.as_ref().expect("built session");
+            engine
+                .runtime
+                .block_on(session.turn_boundary.schedule_refine(PendingRefine {
+                    instructions: Some("Verify the completed outcome".to_string()),
+                    global: false,
+                }));
+        }
+        let mut events = Vec::new();
+        let boundary = engine.run_turn_boundary(&mut |event| {
+            events.push(event);
+            true
+        });
+        assert!(matches!(boundary, BoundaryRun::Proceed));
+        let failure = events
+            .iter()
+            .find(|event| matches!(event, EngineEvent::RefineFailed { .. }))
+            .expect("the refusal surfaced");
+        let EngineEvent::RefineFailed { error, .. } = failure else {
+            unreachable!("matched above")
+        };
+        assert!(
+            error.contains("daemon-backed"),
+            "the refusal names the gate: {error}"
+        );
+        assert!(
+            events.iter().all(|event| {
+                !matches!(
+                    event,
+                    EngineEvent::CustomMessage(row) if row["customType"] == "refinement_outcome"
+                )
+            }),
+            "no inline apply ran at the boundary: {events:?}"
+        );
+        let pending = {
+            let guard = engine.session.blocking_lock();
+            let session = guard.as_ref().expect("built session");
+            engine
+                .runtime
+                .block_on(session.turn_boundary.refine_pending())
+        };
+        assert!(!pending, "the pending request was consumed");
     }
 }

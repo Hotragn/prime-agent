@@ -11,9 +11,8 @@ use pa_agent::types::{AssistantMessage, StopReason};
 use super::provider_park::{is_quota_block_failure, ParkDecisionCallback};
 use super::provider_retry::{
     has_provider_stream_failure, is_agent_lifecycle_failure, is_context_overflow_failure,
-    is_faux_provider_queue_exhausted, is_permanent_provider_failure_kind,
-    is_unsupported_tool_failure, jittered_delay_ms, provider_retry_delay,
-    provider_stream_failure_kind, provider_stream_failure_retry_after_ms,
+    is_permanent_provider_failure_kind, is_unsupported_tool_failure, jittered_delay_ms,
+    provider_retry_delay, provider_stream_failure_kind, provider_stream_failure_retry_after_ms,
     provider_stream_failure_status, retry_jitter_rand01, ProviderRetryDelay, ProviderRetryPolicy,
 };
 
@@ -42,11 +41,45 @@ pub enum AutoRetryEvent {
     /// `auto_retry_end`: the loop settled. `final_error` is present exactly
     /// when `success` is false; `restored_model` is the restored primary.
     End {
+        /// Immutable cancellation outcome, independent of the error text.
+        aborted: bool,
         success: bool,
         attempt: u32,
         final_error: Option<String>,
         restored_model: Option<String>,
     },
+}
+
+/// The host's verdict on a credential rejection (kind `auth`) about to be retried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthRecovery {
+    Retry,
+    /// End the turn with this user-facing error.
+    EndTurn(String),
+}
+
+pub type AuthRecoveryFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = AuthRecovery> + Send>>;
+
+/// Consulted before a credential rejection's one retry.
+pub type AuthRecoveryCallback<'a> = &'a mut dyn FnMut(&AssistantMessage) -> AuthRecoveryFuture;
+
+/// The failed turn carrying the recovery's error, when the recovery ends it.
+pub(super) async fn end_turn_on_auth_rejection(
+    message: &AssistantMessage,
+    auth_recovery: Option<&mut AuthRecoveryCallback<'_>>,
+) -> Option<AssistantMessage> {
+    if provider_stream_failure_kind(message).as_deref() != Some("auth") {
+        return None;
+    }
+    match auth_recovery?(message).await {
+        AuthRecovery::Retry => None,
+        AuthRecovery::EndTurn(error) => {
+            let mut message = message.clone();
+            message.error_message = Some(error);
+            Some(message)
+        }
+    }
 }
 
 /// Drive `attempt` under the shared retry policy until it settles: a turn
@@ -55,6 +88,7 @@ pub enum AutoRetryEvent {
 ///
 /// `park` is the quota-park seam, consulted when a server-requested wait
 /// exceeds the policy cap: `Some` parks the session, `None` gives up.
+/// `auth_recovery` is consulted before a credential rejection's retry.
 ///
 /// # Errors
 ///
@@ -69,6 +103,7 @@ pub async fn run_turn_with_auto_retry<A, AF, E, EF, W, WF>(
     mut emit: E,
     mut wait: W,
     mut park: Option<ParkDecisionCallback<'_>>,
+    mut auth_recovery: Option<AuthRecoveryCallback<'_>>,
 ) -> anyhow::Result<AssistantMessage>
 where
     A: FnMut() -> AF,
@@ -79,13 +114,16 @@ where
     WF: Future<Output = bool>,
 {
     let mut retries_performed = 0u32;
+    let mut auth_retries = 0u32;
     loop {
+        let total_retries = retries_performed + auth_retries;
         let message = attempt().await?;
         if message.stop_reason != StopReason::Error {
-            if retries_performed > 0 {
+            if total_retries > 0 {
                 emit(AutoRetryEvent::End {
+                    aborted: message.stop_reason == StopReason::Aborted,
                     success: true,
-                    attempt: retries_performed,
+                    attempt: total_retries,
                     final_error: None,
                     restored_model: None,
                 })
@@ -94,19 +132,32 @@ where
             return Ok(message);
         }
         if signal.is_some_and(AbortSignal::is_aborted) {
+            emit(AutoRetryEvent::End {
+                aborted: true,
+                success: false,
+                attempt: total_retries,
+                final_error: Some("Retry cancelled".to_string()),
+                restored_model: None,
+            })
+            .await?;
             return Ok(with_stop_reason_aborted(message));
         }
+        let failure_kind = provider_stream_failure_kind(&message);
+        let is_auth_failure = failure_kind.as_deref() == Some("auth");
         // Non-retryable failures never enter the retry bookkeeping: a
         // permanent failure only closes the active retry.
         let non_retryable = is_agent_lifecycle_failure(&message)
-            || is_faux_provider_queue_exhausted(&message)
             // A context overflow can never succeed unchanged: the
             // compact-and-retry recovery owns it.
             || is_context_overflow_failure(&message, context_window)
             || is_unsupported_tool_failure(&message)
             || is_permanent_provider_failure_kind(
-                provider_stream_failure_kind(&message).as_deref(),
-                retries_performed,
+                failure_kind.as_deref(),
+                if is_auth_failure {
+                    auth_retries
+                } else {
+                    retries_performed
+                },
                 provider_stream_failure_status(&message),
             );
         if !policy.enabled || non_retryable {
@@ -114,13 +165,14 @@ where
             // outcome row is FAILURE-scoped, not episode-scoped. TS emits retry
             // events only once a retry was attempted; here a provider failure
             // discloses at attempt 0, the self-managed arms stay silent.
-            if retries_performed > 0
+            if total_retries > 0
                 || (has_provider_stream_failure(&message)
                     && !is_context_overflow_failure(&message, context_window))
             {
                 emit(AutoRetryEvent::End {
+                    aborted: false,
                     success: false,
-                    attempt: retries_performed,
+                    attempt: total_retries,
                     final_error: Some(final_error_of(&message)),
                     restored_model: None,
                 })
@@ -128,11 +180,31 @@ where
             }
             return Ok(message);
         }
-        // The attempt counter bumps before deciding, so the exhaustion
-        // check compares past `max_retries`.
-        retries_performed += 1;
+        if let Some(message) = end_turn_on_auth_rejection(&message, auth_recovery.as_mut()).await {
+            emit(AutoRetryEvent::End {
+                aborted: false,
+                success: false,
+                attempt: total_retries,
+                final_error: Some(final_error_of(&message)),
+                restored_model: None,
+            })
+            .await?;
+            return Ok(message);
+        }
+        // Auth recovery uses its own single-attempt counter so an ordinary
+        // `max_retries = 0` budget does not discard a refreshed credential.
+        let delay_attempt = if is_auth_failure {
+            auth_retries += 1;
+            auth_retries
+        } else {
+            // The attempt counter bumps before deciding, so the exhaustion
+            // check compares past `max_retries`.
+            retries_performed += 1;
+            retries_performed
+        };
+        let next_total_retries = retries_performed + auth_retries;
         let delay = provider_retry_delay(
-            retries_performed,
+            delay_attempt,
             provider_stream_failure_retry_after_ms(&message),
             policy,
         );
@@ -143,10 +215,11 @@ where
             ProviderRetryDelay::Wait { delay_ms } => {
                 // The server-requested-wait arm runs BEFORE the quick-retry
                 // exhaustion check: a quota-blocked final retry still parks.
-                if retries_performed > policy.max_retries {
+                if !is_auth_failure && retries_performed > policy.max_retries {
                     emit(AutoRetryEvent::End {
+                        aborted: false,
                         success: false,
-                        attempt: retries_performed - 1,
+                        attempt: total_retries,
                         final_error: Some(final_error_of(&message)),
                         restored_model: None,
                     })
@@ -183,8 +256,9 @@ where
                     ),
                 };
                 emit(AutoRetryEvent::End {
+                    aborted: false,
                     success: false,
-                    attempt: retries_performed - 1,
+                    attempt: total_retries,
                     restored_model: None,
                     final_error: Some(final_error),
                 })
@@ -193,8 +267,8 @@ where
             }
         };
         emit(AutoRetryEvent::Start {
-            attempt: retries_performed,
-            max_attempts: policy.max_retries,
+            attempt: next_total_retries,
+            max_attempts: policy.max_retries.max(next_total_retries),
             delay_ms,
             error_message: final_error_of(&message),
             reason: RetryStartReason::Quick,
@@ -202,8 +276,9 @@ where
         .await?;
         if !wait(std::time::Duration::from_millis(delay_ms)).await {
             emit(AutoRetryEvent::End {
+                aborted: true,
                 success: false,
-                attempt: retries_performed,
+                attempt: next_total_retries,
                 final_error: Some("Retry cancelled".to_string()),
                 restored_model: None,
             })

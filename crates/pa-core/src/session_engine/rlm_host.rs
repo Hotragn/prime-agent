@@ -1,8 +1,8 @@
 //! The `rlm.*` kernel host-request bridge: wire validation, the child-session
 //! host seam, and handler registration for `rlm.spawn` (`rlm.run`),
 //! `rlm.create_session`, `rlm.find_models`, `rlm.list_subagents`,
-//! `rlm.collect`, `rlm.progress.note`, `rlm.delete_subagent`, and
-//! `rlm.rename`.
+//! `rlm.collect`, `rlm.progress.note`, `rlm.delete_subagent`,
+//! `rlm.rename`, and `rlm.session.messages`.
 //!
 //! Wire contract: the Python side (`rlm/__init__.py`) sends typed requests and
 //! parses strict `snake_case` replies. Pure normalization lives in
@@ -115,6 +115,10 @@ pub struct RlmChildResult {
     /// `queued` | `running` | `done` | `error` | `cancelled`.
     pub status: &'static str,
     pub settled: bool,
+    /// Optional factory task-background observation: true means busy, false
+    /// confirms idle, and absent means unobserved (or an ordinary child).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub factory_task_busy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer_preview: Option<String>,
     /// The full final-answer text (the settle-binding lane; the roster
@@ -133,6 +137,22 @@ pub struct RlmChildResult {
 
 // Requests into the host
 
+/// The child kind a spawn selects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RlmSpawnKind {
+    /// An ordinary agent subagent (the default).
+    #[default]
+    Subagent,
+    /// The Decision API child (`kind="decision"`): the settings
+    /// `decisionModel` serves it, and its intake answers every message
+    /// with one decision.
+    Decision,
+    /// The refinement child: the daemon's refine command spawns it to
+    /// run one planning pass instead of the agent engine. The kernel
+    /// surface never selects it.
+    Refine,
+}
+
 /// Validated `rlm.spawn` request handed to the child-session host.
 #[derive(Debug, Clone)]
 pub struct RlmSpawnRequest {
@@ -143,9 +163,33 @@ pub struct RlmSpawnRequest {
     pub model: Option<String>,
     /// Validated thinking level; the host checks model support.
     pub thinking: Option<String>,
+    /// The child kind the spawn selects: the default subagent or a
+    /// dedicated child engine. One enum field, not a bool per kind.
+    pub kind: RlmSpawnKind,
+    /// Working directory; the host resolves relative paths against the session cwd.
+    pub cwd: Option<String>,
     /// The parent's in-flight turn request the spawn anchors to (TS
     /// `spawnedByRequestId`): `None` for a spawn outside an active run.
     pub spawned_by_request_id: Option<String>,
+    /// The factory run that spawned the child; the daemon records it on
+    /// the child's ledger spawn edge.
+    pub factory: Option<RlmFactoryTag>,
+}
+
+/// The factory executor's run tag on a spawned child (`rlm.spawn`'s
+/// private `factory` kwarg, wire shape `{runId, specId, stateId}`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RlmFactoryTag {
+    pub run_id: String,
+    pub spec_id: String,
+    pub state_id: String,
+    /// The state's output contract (a `pa_factory::Contract` plus the
+    /// bound `inputs`), handed to the child's `factory.emit` through its
+    /// create's runtime metadata. It is never part of the ledger's spawn
+    /// edge.
+    #[serde(skip)]
+    pub contract: Option<Value>,
 }
 
 /// Validated `rlm.create_session` request handed to the host.
@@ -178,6 +222,18 @@ pub trait RlmSubagentHost: Send + Sync {
     /// Rename the current session (`session_id` absent) or one direct
     /// child (TS `rlm.rename`); answers the applied name.
     fn rename(&self, name: String, session_id: Option<String>) -> RlmHostFuture<String>;
+    /// One slice of the current session's display transcript
+    /// (`rlm.session.messages`): `rows[start:][:limit]` over the rows whose role
+    /// matches a `roles` glob, as `{messages: [{index, id, message}], total}`.
+    /// Only the daemon keeps that transcript.
+    fn session_messages(
+        &self,
+        _start: i64,
+        _limit: u64,
+        _roles: Vec<String>,
+    ) -> RlmHostFuture<Value> {
+        Box::pin(async { anyhow::bail!("rlm.session.messages requires a daemon-backed session") })
+    }
 }
 
 /// Host behavior for sessions with no child runtime: truthful empties and the
@@ -469,14 +525,11 @@ pub(crate) struct SemanticSpawnAnchor {
 
 /// Session-scoped RLM state the handlers share.
 pub struct RlmHostBridge {
-    registry: Arc<ModelRegistry>,
+    registry: Arc<std::sync::RwLock<Arc<ModelRegistry>>>,
     pub notes: Arc<RlmProgressNotes>,
     /// Fires on every accepted note; `None` keeps the store the only surface.
     note_emit: Option<RlmProgressNoteEmit>,
     host: Arc<dyn RlmSubagentHost>,
-    /// The child-usage attribution producer `rlm.spawn` registers into
-    /// and the daemon's child observation drives.
-    pub usage: Arc<super::rlm_usage::RlmChildUsageAttributions>,
     /// The spawn anchor [`register_run`] reads the in-flight turn from
     /// (`None` until the engine built the session's agent).
     pub(crate) semantic_spawn: std::sync::OnceLock<SemanticSpawnAnchor>,
@@ -489,17 +542,25 @@ impl RlmHostBridge {
     pub fn new(
         registry: Arc<ModelRegistry>,
         host: Arc<dyn RlmSubagentHost>,
-        usage: Arc<super::rlm_usage::RlmChildUsageAttributions>,
         note_emit: Option<RlmProgressNoteEmit>,
     ) -> Self {
         Self {
-            registry,
+            registry: Arc::new(std::sync::RwLock::new(registry)),
             notes: Arc::new(RlmProgressNotes::default()),
             note_emit,
             host,
-            usage,
             semantic_spawn: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Replace the model registry `rlm.find_models` searches (called after
+    /// `/reload` or a catalog refresh so live sessions immediately see newly
+    /// published models without restarting).
+    pub fn replace_model_registry(&self, registry: Arc<ModelRegistry>) {
+        *self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = registry;
     }
 }
 
@@ -513,6 +574,7 @@ pub fn register_rlm_host_handlers(handlers: &mut HostRequestHandlers, bridge: &A
     register_delete_subagent(handlers, bridge);
     register_collect(handlers, bridge);
     register_rename(handlers, bridge);
+    register_session_messages(handlers, bridge);
 }
 
 fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
@@ -537,7 +599,12 @@ fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHost
                         "rlm.find_models limit must be an integer from 1 to {MAX_RLM_MODEL_SEARCH_LIMIT}"
                     );
                 };
-                let models: Vec<RlmModelInfo> = registry
+                let current_registry = Arc::clone(
+                    &*registry
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                let models: Vec<RlmModelInfo> = current_registry
                     .get_rlm_searchable_models()
                     .into_iter()
                     .map(|model| RlmModelInfo {
@@ -628,11 +695,6 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
                     None => None,
                 };
                 let handle = bridge.host.spawn(request).await?;
-                // TS `_findLastAssistantMessage` at spawn: the spawning
-                // assistant row (persisted at `message_end` before tool
-                // execution) is the target every child-usage attribution
-                // folds into.
-                bridge.usage.register_spawn(&handle.rlm_child_id).await;
                 serde_json::to_value(&handle).map_err(anyhow::Error::new)
             })
         }),
@@ -644,23 +706,74 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
 fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmSpawnRequest> {
     const OPERATION: &str = "rlm.spawn";
     let kwargs = kwargs_from_payload(data);
-    reject_unsupported_kwargs(&kwargs, OPERATION, &["name", "model", "thinking"])?;
+    reject_unsupported_kwargs(
+        &kwargs,
+        OPERATION,
+        &[
+            "name",
+            "model",
+            "thinking",
+            "cwd",
+            "factory",
+            "factoryContract",
+            "kind",
+        ],
+    )?;
+    let kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
+        None => RlmSpawnKind::Subagent,
+        Some("decision") => RlmSpawnKind::Decision,
+        Some(other) => {
+            anyhow::bail!(
+                "rlm.spawn kind must be \"decision\" when given, not {other:?}. Only the Decision \
+                 API child has a kind."
+            )
+        }
+    };
     let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
     let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
     if let Some(name) = &name {
         assert_direct_agent_message_target(name)?;
     }
     let model = optional_string_kwarg(&kwargs, "model", OPERATION)?;
+    // A decision child's model comes from the `decisionModel` setting —
+    // the same refusal the decision request path serves — so the pair is
+    // refused here instead of silently dropping the model.
+    if model.is_some() && kind == RlmSpawnKind::Decision {
+        anyhow::bail!(
+            "The decision child's model comes from the decisionModel setting; the spawn carries no \
+             model (got {model:?})."
+        );
+    }
     let model = normalize_requested_rlm_subagent_model(model, OPERATION)?;
     let thinking = optional_string_kwarg(&kwargs, "thinking", OPERATION)?;
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
+    let cwd = cwd_kwarg(&kwargs, OPERATION)?;
+    let mut factory: Option<RlmFactoryTag> = match kwargs.get("factory") {
+        None | Some(Value::Null) => None,
+        Some(tag) => Some(serde_json::from_value(tag.clone()).map_err(|_| {
+            anyhow::anyhow!(
+                "{OPERATION} factory must be an object with string runId, specId, and stateId"
+            )
+        })?),
+    };
+    match (kwargs.get("factoryContract"), factory.as_mut()) {
+        (None | Some(Value::Null), _) => {}
+        (Some(contract @ Value::Object(_)), Some(tag)) => tag.contract = Some(contract.clone()),
+        (Some(Value::Object(_)), None) => {
+            anyhow::bail!("{OPERATION} factoryContract needs the factory run tag")
+        }
+        (Some(_), _) => anyhow::bail!("{OPERATION} factoryContract must be an object"),
+    }
     Ok(RlmSpawnRequest {
         prompt: prompt.to_string(),
         name,
         model,
         thinking,
+        kind,
+        cwd,
         spawned_by_request_id: None,
+        factory,
     })
 }
 
@@ -696,17 +809,7 @@ fn register_create_session(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmH
                 let thinking =
                     normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?
                         .map(String::from);
-                let cwd = match kwargs.get("cwd") {
-                    None => None,
-                    Some(Value::String(cwd)) => {
-                        let cwd = cwd.trim();
-                        if cwd.is_empty() {
-                            anyhow::bail!("rlm.create_session cwd must be a non-empty string");
-                        }
-                        Some(cwd.to_string())
-                    }
-                    Some(_) => anyhow::bail!("rlm.create_session cwd must be a non-empty string"),
-                };
+                let cwd = cwd_kwarg(&kwargs, OPERATION)?;
                 let handle = host
                     .create_session(RlmCreateSessionRequest {
                         prompt: prompt.to_string(),
@@ -843,6 +946,28 @@ fn register_rename(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridg
     );
 }
 
+fn register_session_messages(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        start: i64,
+        limit: u64,
+        roles: Vec<String>,
+    }
+    let host = Arc::clone(&bridge.host);
+    handlers.register(
+        "rlm.session.messages",
+        host_handler(move |payload| {
+            let host = Arc::clone(&host);
+            Box::pin(async move {
+                let request: Request = serde_json::from_value(payload.data.clone())
+                    .map_err(|error| anyhow::anyhow!("rlm.session.messages is invalid: {error}"))?;
+                host.session_messages(request.start, request.limit, request.roles)
+                    .await
+            })
+        }),
+    );
+}
+
 /// Present-but-non-string kwargs fail like the TS normalizers do.
 fn optional_string_kwarg<'a>(
     kwargs: &'a Map<String, Value>,
@@ -853,6 +978,14 @@ fn optional_string_kwarg<'a>(
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value)),
         Some(_) => anyhow::bail!("{operation} {key} must be a string"),
+    }
+}
+
+fn cwd_kwarg(kwargs: &Map<String, Value>, operation: &str) -> anyhow::Result<Option<String>> {
+    match kwargs.get("cwd") {
+        None => Ok(None),
+        Some(Value::String(cwd)) if !cwd.trim().is_empty() => Ok(Some(cwd.trim().to_string())),
+        Some(_) => anyhow::bail!("{operation} cwd must be a non-empty string"),
     }
 }
 
@@ -1000,6 +1133,7 @@ mod tests {
                     session_dir: Some("/tmp/sub-1".into()),
                     status: "done",
                     settled: true,
+                    factory_task_busy: None,
                     answer_preview: Some("all done".into()),
                     answer_text: Some("all done".into()),
                     error: None,
@@ -1085,6 +1219,7 @@ mod tests {
                 subagent_host: host,
                 usage_store: None,
                 progress_note_emit: None,
+                inbox: None,
             },
             None,
             None,
@@ -1190,6 +1325,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn find_models_sees_replaced_model_registry_without_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wiring = wired(dir.path(), None);
+
+        let before = call(
+            &wiring,
+            "rlm.find_models",
+            json!({ "type": "rlm.find_models", "query": "test-provider/glm-5.4" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            before["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["selector"] != "test-provider/glm-5.4"),
+            "glm-5.4 is absent before registry swap"
+        );
+
+        std::fs::write(
+            dir.path().join("models.json"),
+            serde_json::to_string(&json!({
+                "providers": {
+                    "test-provider": {
+                        "baseUrl": "https://example.invalid/v1",
+                        "apiKey": "TEST_KEY",
+                        "api": "openai-completions",
+                        "models": [
+                            { "id": "glm-5.4", "name": "GLM 5.4" },
+                        ],
+                    },
+                },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut auth = crate::auth::AuthStorage::in_memory_without_env(
+            &crate::auth::AuthStorageData::default(),
+            Arc::new(crate::auth::NoOAuth),
+        );
+        auth.set_runtime_api_key("test-provider", "sk-test".to_string());
+        let updated = Arc::new(ModelRegistry::create(auth, dir.path().join("models.json")));
+        wiring.rlm.replace_model_registry(updated);
+
+        let after = call(
+            &wiring,
+            "rlm.find_models",
+            json!({ "type": "rlm.find_models", "query": "test-provider/glm-5.4" }),
+        )
+        .await
+        .unwrap();
+        let models = after["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["selector"], "test-provider/glm-5.4");
+    }
+
+    #[tokio::test]
     async fn progress_note_throttles_and_stores() {
         let dir = tempfile::TempDir::new().unwrap();
         let wiring = wired(dir.path(), None);
@@ -1260,6 +1453,7 @@ mod tests {
                 progress_note_emit: Some(Arc::new(move |message, timestamp| {
                     sink.lock().unwrap().push((message.to_string(), timestamp));
                 })),
+                inbox: None,
             },
             None,
             None,
@@ -1304,7 +1498,11 @@ mod tests {
             json!({
                 "type": "rlm.run",
                 "prompt": "ship the lane",
-                "kwargs": { "name": "worker", "model": "p/m", "thinking": "High" }
+                "kwargs": {
+                    "name": "worker", "model": "p/m", "thinking": "High", "cwd": "lanes/a",
+                    "factory": { "runId": "r1", "specId": "sw", "stateId": "build" },
+                    "factoryContract": { "outputs": [{ "name": "verdict", "type": "text" }], "records": {}, "inputs": {} },
+                }
             }),
         )
         .await
@@ -1324,7 +1522,61 @@ mod tests {
         assert_eq!(requests[0].name.as_deref(), Some("worker"));
         assert_eq!(requests[0].model.as_deref(), Some("p/m"));
         assert_eq!(requests[0].thinking.as_deref(), Some("high"));
+        assert_eq!(requests[0].kind, RlmSpawnKind::Subagent);
+        assert_eq!(requests[0].cwd.as_deref(), Some("lanes/a"));
+        assert_eq!(
+            requests[0].factory,
+            Some(RlmFactoryTag {
+                run_id: "r1".to_string(),
+                spec_id: "sw".to_string(),
+                state_id: "build".to_string(),
+                contract: Some(
+                    json!({ "outputs": [{ "name": "verdict", "type": "text" }], "records": {}, "inputs": {} })
+                ),
+            })
+        );
         drop(requests);
+
+        // The decision-child kind parses into the spawn request; unknown
+        // kinds refuse.
+        let response = call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w", "kind": "decision" } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["name"], "worker");
+        let requests = spawn_requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].kind, RlmSpawnKind::Decision);
+        drop(requests);
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w", "kind": "oracle" } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rlm.spawn kind must be \"decision\" when given, not \"oracle\". Only the Decision API \
+             child has a kind."
+        );
+        // A decision child's model comes from the `decisionModel` setting:
+        // the pair is refused instead of silently dropping the model.
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w", "kind": "decision", "model": "p/m" } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The decision child's model comes from the decisionModel setting; the spawn carries no \
+             model (got Some(\"p/m\"))."
+        );
 
         // Validation: prompt type, unsupported kwargs, name rules.
         let error = call(&wiring, "rlm.run", json!({ "kwargs": {} }))

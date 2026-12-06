@@ -23,6 +23,9 @@
 )]
 #![cfg(unix)]
 
+#[path = "support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -61,17 +64,11 @@ fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon
         )
         .spawn()
         .expect("spawn pa-daemon supervisor");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Daemon {
-                child,
-                socket: socket.to_path_buf(),
-            };
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    daemon_socket::wait_until_listening(socket, Duration::from_secs(10));
+    Daemon {
+        child,
+        socket: socket.to_path_buf(),
     }
-    panic!("supervisor socket never appeared");
 }
 
 struct Client {
@@ -195,12 +192,14 @@ impl Client {
 #[test]
 fn stale_active_id_rebinds_after_worker_replacement() {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let socket = dir.path().join("daemon.sock");
-    let agent_dir = dir.path().join("agent");
+    // Canonical, so the paths the daemon reports (canonicalized) match.
+    let root = dir.path().canonicalize().expect("canonical temp dir");
+    let socket = root.join("daemon.sock");
+    let agent_dir = root.join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let _daemon = spawn_daemon(&socket, &agent_dir);
 
-    let script_path = dir.path().join("script.json");
+    let script_path = root.join("script.json");
     std::fs::write(
         &script_path,
         serde_json::json!({ "responses": [
@@ -211,7 +210,7 @@ fn stale_active_id_rebinds_after_worker_replacement() {
     )
     .expect("write script");
     let create_config = serde_json::json!({
-        "cwd": dir.path().to_string_lossy(),
+        "cwd": root.to_string_lossy(),
         "sessionDir": agent_dir.join("sessions").to_string_lossy(),
         "script": script_path.to_string_lossy(),
     });

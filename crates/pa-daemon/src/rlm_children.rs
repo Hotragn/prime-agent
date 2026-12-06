@@ -18,7 +18,6 @@ use pa_core::session_engine::rlm_host::{
 use pa_core::session_engine::rlm_notices::{
     create_rlm_child_failure_message, create_rlm_child_terminal_notice, RlmChildTerminalNotice,
 };
-use pa_core::session_engine::rlm_usage::{RlmChildUsageReport, RlmChildUsageSink};
 use pa_types::daemon::{DaemonCommand, DaemonSessionLifecycle, PromptInput};
 use pa_types::session::CustomMessage;
 use serde_json::{json, Value};
@@ -28,9 +27,12 @@ use pa_core::session_engine::rlm_host::{
     rlm_child_session_dir, rlm_depth_limit_error, spawn_name_unavailable_error,
 };
 
+use retirement::Retirement;
+use run_state::{RunEvent, RunState, RunVerdict};
+
 use crate::rlm_child_model::{
-    assert_thinking_supported, cap_text, compact_rlm_text, resolve_child_model, rlm_child_label,
-    ANSWER_TEXT_MAX_CHARS,
+    assert_thinking_supported, cap_text, compact_rlm_text, resolve_child_cwd, resolve_child_model,
+    rlm_child_label, ANSWER_TEXT_MAX_CHARS,
 };
 use crate::supervisor_link::SupervisorLink;
 use crate::util::now_ms;
@@ -71,8 +73,8 @@ const STATE_TIMEOUT_MS: u64 = 30_000;
 const KILL_TIMEOUT_MS: u64 = 30_000;
 /// Budget for one session rename over the supervisor route (TS uses 30s).
 const RENAME_TIMEOUT_MS: u64 = 30_000;
-/// Grace over a collect budget passed to the worker `wait_for_idle`.
-const IDLE_WAIT_GRACE_MS: u64 = 5_000;
+/// Grace added to explicit `wait_for_idle` budgets at the caller link and supervisor route.
+pub(crate) const IDLE_WAIT_GRACE_MS: u64 = 5_000;
 const NOTICE_DELIVERY_TIMEOUT_MS: u64 = 30_000;
 /// Prompts longer than this are not mirrored into create runtime metadata.
 const RUNTIME_METADATA_PROMPT_MAX: usize = 4096;
@@ -83,10 +85,6 @@ const WATCH_POLL_INTERVAL_MS: u64 = 2_000;
 /// roster reads never run their own worker recovery.
 const WATCH_MAX_UNREACHABLE_POLLS: u32 = 150;
 
-/// How long a follow-up usage watcher waits for the child's turn to start
-/// before retiring; an unpicked delivery attributes nothing.
-const FOLLOWUP_START_GRACE_MS: u64 = 30_000;
-const FOLLOWUP_START_POLL_MS: u64 = 2_000;
 #[derive(Debug, Clone, Default)]
 pub struct ParentIdentity {
     pub rlm_depth: u32,
@@ -100,6 +98,9 @@ pub struct ParentIdentity {
     pub thinking: Option<String>,
     /// Verification seam: create children with a scripted engine file.
     pub child_script: Option<String>,
+    /// This session is a refinement child: it spawns no children (they
+    /// would be ordinary sessions that can write the harness).
+    pub refine_child: bool,
 }
 
 impl ParentIdentity {
@@ -130,6 +131,23 @@ pub(crate) fn durable_child_selector(session_id: Option<&str>, rlm_child_id: &st
     session_id.unwrap_or(rlm_child_id).to_string()
 }
 
+/// Peer rows can contain pushed snapshots or older supervisor pulls.
+/// At equal embedded counters retain a direct observation conservatively;
+/// a greater counter refreshes either source normally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChildObservationSource {
+    Roster,
+    Direct,
+}
+
+#[derive(Debug)]
+struct ChildObservation {
+    request_order: u64,
+    worker_instance_id: Option<String>,
+    sequence: Option<u64>,
+    source: ChildObservationSource,
+}
+
 /// One tracked child session.
 #[derive(Debug)]
 struct ChildRecord {
@@ -141,12 +159,12 @@ struct ChildRecord {
     model: String,
     label: String,
     started_at_ms: u64,
-    /// Terminal state (`done` | `error` | `cancelled`); running while absent.
-    settled_status: Option<&'static str>,
-    /// Set only by the settle funnel, after the terminal notice is delivered; the
-    /// terminal status flips earlier, so the quiescence predicate waits out the
-    /// notice window.
-    settled: bool,
+    run: RunState,
+    /// The Decision API child (`rlm.spawn kind="decision"`): its spawn
+    /// task is a readiness handshake, never its whole run — the settle
+    /// watcher's terminal handling (the ledger display's completed flip)
+    /// is withheld for it.
+    decision_child: bool,
     answer_preview: Option<String>,
     /// The full final-answer text (bounded by
     /// [`ANSWER_TEXT_MAX_CHARS`]), the collect envelope's binding lane:
@@ -157,62 +175,51 @@ struct ChildRecord {
     /// A child agent message arrived since its task was admitted; the
     /// no-reply terminal notice is withheld once set.
     replied_since_task: bool,
+    /// The latest progress note the parent observed on the child's live
+    /// summary (the supervisor roster join, a refresh's `get_state`); a
+    /// settled row keeps it — the child clears its own note at its run
+    /// boundaries, so only what a read saw survives one.
+    progress_note: Option<String>,
+    /// The child's tool-call count as last observed live; `None` until a
+    /// read saw one (the wire omits a zero count, TS parity).
+    tool_use_count: Option<u64>,
+    /// Freshness of the last live summary, shared by roster and direct reads.
+    live_observation: Option<ChildObservation>,
+    /// Direct reads establish process generations in capture order.
+    direct_observation: Arc<Mutex<()>>,
     /// The terminal notice was claimed: exactly one of the settle watcher,
     /// the delete path, or a late natural settle delivers it.
     notice_delivered: bool,
-    /// The task prompt was admitted; never settle a pre-prompt child (it
-    /// is idle with an empty queue by construction).
-    prompt_admitted: bool,
-    /// Terminal error text: the cancel reason for a cancelled run, the
-    /// failure text for a failed one.
-    error: Option<String>,
-    /// The parent session closed while this child ran: the settle watcher
-    /// exits without a notice — none is owed to a session being torn down.
-    closed_by_parent: bool,
-    /// Confirmed retirement completed its roster, notice and settle bookkeeping.
-    retirement_finished: bool,
-    /// Claim the synchronous delete notifier once across interrupted retirement retries.
-    retirement_notified: bool,
-    /// Claim the retirement roster event once even if a later await is canceled.
-    retirement_roster_emitted: bool,
-    /// The final unregister acknowledged completion; retries must not repeat it.
-    usage_registration_forgotten: bool,
-    /// The child's durable session file: the usage walk's source.
+    /// A factory state's child: the factory reads its settle through
+    /// collect, so no terminal notice reaches the parent conversation.
+    factory: bool,
+    /// The latest opt-in task-work observation, separate from the assistant
+    /// turn's terminal status so resident child sessions remain resident.
+    factory_task_busy: Option<bool>,
+    /// The refinement child (the daemon's `refine_child` spawn): a
+    /// one-shot refinement run whose record the registry retires at its
+    /// own settle — no engine-side teardown — and whose terminal outcome
+    /// goes to the engine's refine terminal hook, never the parent
+    /// conversation.
+    refine_child: bool,
+    /// The delete or close of this child, kept apart from `run` so a live run
+    /// is never faked settled during a delete's kill.
+    retirement: Retirement,
+    /// The child's durable session file.
     session_file: Option<String>,
-    /// Rows of [`ChildRecord::session_file`] already folded into the
-    /// parent's attribution rows. The walk resumes here, so repeated
-    /// observation never double-bills a child. `None` on a reseeded row:
-    /// nothing has been observed since the reseed, and the first delivery
-    /// primes the cursor at the file's tail.
-    attributed_rows: Option<usize>,
-    /// Frozen before delivery: cancellation and retries keep the same row identities.
-    pending_usage_report: Option<(RlmChildUsageReport, usize)>,
-    /// A follow-up usage watcher is live for this retained child
-    /// (delayed agent messaging after the task run settled).
-    usage_watch_live: bool,
-    /// A delivery arrived while the follow-up watcher was live: it re-arms
-    /// at its settle instead of stacking a second watcher.
-    usage_rearm: bool,
-    /// Serializes usage emissions for this child without holding the record lock across them.
-    emit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     last_emitted_status: Option<&'static str>,
-    /// Serializes parent-directed rename and delete for this child.
+    /// Serializes kickoff admission, rename, and retirement for this child.
     rename_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ChildRecord {
-    /// Raw run status: `running` | `done` | `error` | `cancelled`.
-    fn status(&self) -> &'static str {
-        self.settled_status.unwrap_or("running")
-    }
-
     fn snapshot_value(&self) -> Value {
         let mut snapshot = json!({
             "id": self.rlm_child_id,
             "activeSessionId": self.active_session_id,
             "sessionName": self.session_name,
             "label": self.label,
-            "status": self.status(),
+            "status": self.run.status(),
             "durationMs": now_ms().saturating_sub(self.started_at_ms),
             "sessionDir": self.session_dir,
         });
@@ -222,7 +229,7 @@ impl ChildRecord {
         if let Some(answer) = &self.answer_preview {
             snapshot["answerPreview"] = json!(answer);
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = self.run.error() {
             snapshot["error"] = json!(error);
         }
         snapshot
@@ -232,11 +239,11 @@ impl ChildRecord {
     /// `cancelled` (TS keeps a cancelled run's status verbatim in the
     /// registry row).
     fn roster_status(&self) -> &'static str {
-        match self.status() {
-            "done" => "completed",
-            "error" => "error",
-            "cancelled" => "cancelled",
-            _ => "running",
+        match self.run.verdict() {
+            None => "running",
+            Some(RunVerdict::Done) => "completed",
+            Some(RunVerdict::Error(_)) => "error",
+            Some(RunVerdict::Cancelled(_)) => "cancelled",
         }
     }
 
@@ -256,7 +263,7 @@ impl ChildRecord {
 /// Whether any record's settle funnel has not fired yet.
 async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
     for record in children {
-        if !record.lock().await.settled {
+        if !record.lock().await.run.funnel_fired() {
             return true;
         }
     }
@@ -280,6 +287,7 @@ struct DeletedChild {
     /// re-delete receipt reports it verbatim, so a repeated retire reads
     /// the same verdict as the first).
     status: &'static str,
+    factory: bool,
     answer_preview: Option<String>,
     /// The envelope's error: the child's own terminal error when one was
     /// recorded, else the delete reason.
@@ -322,22 +330,36 @@ pub type DeleteNotifier = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 pub(crate) type ChildUpdateSink = std::sync::Arc<dyn Fn(Value) + Send + Sync>;
 
-#[derive(Debug, Clone, Copy)]
-enum RetirementIntent {
-    Delete { was_running: bool },
-    Close,
+/// How a refinement child's run ended, as its parent applies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RefineChildOutcome {
+    /// The run finished: its final message is the proposal.
+    Answered(String),
+    /// The run ended without a proposal: its error or cancel reason, `None`
+    /// for a run that ended without one or without a final message.
+    Failed(Option<String>),
 }
 
-#[derive(Clone)]
-struct RetiredChild {
-    record: Arc<Mutex<ChildRecord>>,
-    intent: RetirementIntent,
+/// The parent engine's refinement-child terminal hook: the child's active
+/// session id and how its run ended.
+pub(crate) type RefineTerminalHook = std::sync::Arc<dyn Fn(&str, RefineChildOutcome) + Send + Sync>;
+
+/// The parent worker's turn state as the detached child prompt tasks read it.
+#[derive(Debug, Clone, Copy, Default)]
+struct ParentTurn {
+    completed: u64,
+    running: bool,
 }
 
 struct SupervisorChildSessionsInner {
     link: Arc<SupervisorLink>,
     agent_dir: PathBuf,
     parent_active_session_id: String,
+    /// The worker's supervisor token: the roster read that joins the
+    /// children's live summaries authenticates with it.
+    worker_token: String,
+    /// Request-start order for independent roster and child-state connections.
+    observation_requests: std::sync::atomic::AtomicU64,
     /// The parent session's live name (the worker's summary, the TS
     /// `sessionName` of every spawn row's `from` endpoint): `None` until
     /// the worker publishes a summary, and refreshed by every rename.
@@ -346,19 +368,21 @@ struct SupervisorChildSessionsInner {
     // an await, so sync engine paths can set it without a runtime `block_on`.
     identity: std::sync::Mutex<ParentIdentity>,
     children: Mutex<Vec<Arc<Mutex<ChildRecord>>>>,
-    /// Confirmed-dead children whose final usage remains owed. Not roster or slot owners.
-    retired_usage: std::sync::Mutex<Vec<RetiredChild>>,
     /// Spawn-name reservations held until admission is durable, so
     /// parallel same-name spawns cannot both admit (default names never reserve).
     pending_spawn_names: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Delete-receipt tombstones: a deleted child's identity stays behind
     /// the registry so `collect` answers a just-deleted selector.
     deleted_children: std::sync::Mutex<std::collections::HashMap<String, DeletedChild>>,
-    /// Bumped once per completed parent turn: mid-turn prompt tasks wait for the next bump (the
-    /// continuation is in flight before the child's first model turn).
-    turn_done: tokio::sync::watch::Sender<u64>,
+    /// The parent worker's turn boundary: prompts spawned mid-turn wait for
+    /// this boundary unless a positive collect releases that selected child.
+    parent_turn: tokio::sync::watch::Sender<ParentTurn>,
     /// The parent engine's child-settle hook (goal continuation resume).
     settle_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Where a refinement child's terminal outcome goes instead of the
+    /// parent conversation (the engine fails the refinement it never
+    /// answered).
+    refine_terminal_hook: std::sync::Mutex<Option<RefineTerminalHook>>,
     /// Whether any tracked child run is unsettled (the `any_running`
     /// verdict, re-read at every registry change): a sync read for the
     /// worker's session summary, and a change feed the worker turns into
@@ -373,9 +397,6 @@ struct SupervisorChildSessionsInner {
     /// The model-allowlist refusal telemetry: `spawn`/`create_session`
     /// refusals emit through the engine's shared lazily-built client.
     model_refusal_telemetry: std::sync::Arc<crate::model_allowlist::ModelRefusalTelemetry>,
-    /// The engine's child-usage attribution producer; it owns the target
-    /// row and the durable append.
-    usage_sink: std::sync::Mutex<Option<std::sync::Arc<dyn RlmChildUsageSink>>>,
     /// The delete notification hook: a deleted child must leave the cached
     /// `/context` children immediately, not wait for the next refresh.
     delete_notifier: std::sync::Mutex<Option<DeleteNotifier>>,
@@ -398,30 +419,36 @@ impl Clone for SupervisorChildSessions {
 }
 
 impl SupervisorChildSessions {
-    /// Children registry bound to one parent session worker.
+    /// Children registry bound to one parent session worker. The worker's
+    /// supervisor token is known at construction (the daemon hands the same
+    /// config to the message controllers) and rides the registry from the
+    /// start: a roster read that joins the children's live summaries
+    /// authenticates with it.
     pub fn new(
         link: Arc<SupervisorLink>,
         agent_dir: PathBuf,
         parent_active_session_id: String,
         model_refusal_telemetry: std::sync::Arc<crate::model_allowlist::ModelRefusalTelemetry>,
+        worker_token: String,
     ) -> Self {
         Self {
             inner: Arc::new(SupervisorChildSessionsInner {
                 link,
                 agent_dir,
                 parent_active_session_id,
+                worker_token,
+                observation_requests: std::sync::atomic::AtomicU64::new(0),
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
                 children: Mutex::new(Vec::new()),
-                retired_usage: std::sync::Mutex::new(Vec::new()),
                 pending_spawn_names: std::sync::Mutex::new(std::collections::HashSet::new()),
                 deleted_children: std::sync::Mutex::new(std::collections::HashMap::new()),
-                turn_done: tokio::sync::watch::Sender::new(0),
+                parent_turn: tokio::sync::watch::Sender::new(ParentTurn::default()),
                 settle_hook: std::sync::Mutex::new(None),
+                refine_terminal_hook: std::sync::Mutex::new(None),
                 running: tokio::sync::watch::Sender::new(false),
                 settle_notify: tokio::sync::Notify::new(),
                 model_refusal_telemetry,
-                usage_sink: std::sync::Mutex::new(None),
                 delete_notifier: std::sync::Mutex::new(None),
                 child_update_sink: std::sync::Mutex::new(None),
                 semantic_edges: std::sync::Mutex::new(None),
@@ -450,10 +477,21 @@ impl SupervisorChildSessions {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
     }
 
-    /// The worker saw the parent's turn end: release prompt tasks waiting
+    /// The worker started a parent turn: spawns admitted from here on hold
+    /// their task prompt until the boundary, unless a positive collect releases it.
+    pub fn notify_turn_started(&self) {
+        self.inner
+            .parent_turn
+            .send_modify(|turn| turn.running = true);
+    }
+
+    /// The worker saw the parent's turn end: release prompts still waiting
     /// on the boundary (called once per `EngineEvent::Done`).
     pub fn notify_turn_done(&self) {
-        self.inner.turn_done.send_modify(|value| *value += 1);
+        self.inner.parent_turn.send_modify(|turn| {
+            turn.completed += 1;
+            turn.running = false;
+        });
     }
 
     /// Register the child-settle hook: fired once per settled child run
@@ -466,17 +504,18 @@ impl SupervisorChildSessions {
         *self.inner.settle_hook.lock().expect("settle hook lock") = Some(hook);
     }
 
-    /// Wire the engine's child-usage attribution producer.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the usage-sink mutex is poisoned.
-    pub fn set_usage_sink(&self, sink: Arc<dyn RlmChildUsageSink>) {
-        *self.inner.usage_sink.lock().expect("usage sink lock") = Some(sink);
+    /// Register the refinement-child terminal hook: a refine child's
+    /// terminal outcome reaches it instead of the parent conversation.
+    pub(crate) fn set_refine_terminal_hook(&self, hook: RefineTerminalHook) {
+        *self
+            .inner
+            .refine_terminal_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     /// Wire the parent session's semantic-edge recorder (the per-build
-    /// handoff beside the usage sink): the settle watcher records a
+    /// handoff): the settle watcher records a
     /// returned child's last committed request into it.
     ///
     /// # Panics
@@ -615,6 +654,48 @@ impl SupervisorChildSessions {
         snapshots
     }
 
+    /// Session directories and optional durable session ids for every tracked
+    /// child — both live and deleted — so cumulative semantic-edge exports
+    /// retain retired children's ledgers and resolve `subagent_cancel` edges.
+    pub async fn semantic_edge_child_roots(&self) -> Vec<(PathBuf, Option<String>)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut roots = Vec::new();
+        {
+            let children = self.inner.children.lock().await;
+            for record in children.iter() {
+                let record = record.lock().await;
+                if !record.session_dir.is_empty() {
+                    let dir = PathBuf::from(&record.session_dir);
+                    if seen.insert(dir.clone()) {
+                        roots.push((dir, record.session_id.clone()));
+                    }
+                }
+            }
+        }
+        let mut deleted: Vec<(String, PathBuf, Option<String>)> = self
+            .inner
+            .deleted_children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|child| !child.session_dir.is_empty())
+            .map(|child| {
+                (
+                    child.rlm_child_id.clone(),
+                    PathBuf::from(&child.session_dir),
+                    child.session_id.clone(),
+                )
+            })
+            .collect();
+        deleted.sort_by(|left, right| left.0.cmp(&right.0));
+        for (_, dir, session_id) in deleted {
+            if seen.insert(dir.clone()) {
+                roots.push((dir, session_id));
+            }
+        }
+        roots
+    }
+
     /// Registry snapshot for the `agent_message` family view: no
     /// per-child worker refresh, so addressing never blocks.
     pub async fn child_identities(&self) -> Vec<RlmChildIdentity> {
@@ -632,13 +713,17 @@ impl SupervisorChildSessions {
         identities
     }
 
-    /// Re-arm usage observation for a child after an agent message was
-    /// delivered to it; no-op for non-children or already-observed targets.
-    pub async fn observe_child_usage(&self, target: &str) {
-        let Some(record) = self.inner.find_record(target).await else {
-            return;
-        };
-        SupervisorChildSessionsInner::arm_usage_watch(&self.inner, &record).await;
+    /// Release a refine child's held task prompt: its parent calls this once
+    /// the child's flight is recorded, so the child's settle always finds it.
+    pub async fn release_child_prompt(&self, rlm_child_id: &str) {
+        let children = self.inner.children.lock().await;
+        for record in children.iter() {
+            let mut record = record.lock().await;
+            if record.rlm_child_id == rlm_child_id {
+                record.run.apply(RunEvent::ReleasePrompt);
+                return;
+            }
+        }
     }
 
     /// Record that this child replied since its task was admitted; the
@@ -658,14 +743,22 @@ impl SupervisorChildSessions {
     /// registry).
     #[cfg(test)]
     pub(crate) async fn settle_test_child(&self, child_active_session_id: &str) {
-        let children = self.inner.children.lock().await;
-        for record in children.iter() {
-            let mut record = record.lock().await;
-            if record.active_session_id == child_active_session_id {
-                record.settled_status = Some("done");
-                // The settle funnel's flag: the quiescence predicate reads it, not
-                // the terminal status.
-                record.settled = true;
+        let children = self.inner.children.lock().await.clone();
+        for record in children {
+            let matched = {
+                let mut record = record.lock().await;
+                let matched = record.active_session_id == child_active_session_id;
+                if matched {
+                    record.run.apply(RunEvent::IdleRead {
+                        final_turn_error: None,
+                    });
+                }
+                matched
+            };
+            if matched {
+                // The settle funnel marks the run settled and fires the hook
+                // that releases the goal continuation, as a real settle does.
+                self.inner.fire_settle_hook(&record).await;
             }
         }
     }
@@ -687,26 +780,22 @@ impl SupervisorChildSessions {
                 model: String::new(),
                 label: String::new(),
                 started_at_ms: 0,
-                settled_status: None,
-                settled: false,
+                run: RunState::admitted(),
+                decision_child: false,
                 answer_preview: None,
                 answer_text: None,
                 answer_captured: false,
                 replied_since_task: false,
+                progress_note: None,
+                tool_use_count: None,
+                live_observation: None,
+                direct_observation: Arc::new(Mutex::new(())),
                 notice_delivered: false,
-                prompt_admitted: true,
-                error: None,
-                closed_by_parent: false,
-                retirement_finished: false,
-                retirement_notified: false,
-                retirement_roster_emitted: false,
-                usage_registration_forgotten: false,
+                factory: false,
+                factory_task_busy: None,
+                refine_child: false,
+                retirement: Retirement::live(),
                 session_file: None,
-                attributed_rows: Some(0),
-                pending_usage_report: None,
-                usage_watch_live: false,
-                usage_rearm: false,
-                emit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 last_emitted_status: None,
                 rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             })));
@@ -753,7 +842,7 @@ impl SupervisorChildSessions {
     }
 
     fn entry(record: &ChildRecord) -> RlmSubagentEntry {
-        let running = record.settled_status.is_none();
+        let running = record.run.is_running();
         RlmSubagentEntry {
             rlm_child_id: record.rlm_child_id.clone(),
             active_session_id: Some(record.active_session_id.clone()),
@@ -767,11 +856,11 @@ impl SupervisorChildSessions {
                 kind: "executing",
                 tool_name: None,
             }),
-            tool_use_count: None,
+            tool_use_count: record.tool_use_count,
             duration_ms: Some(now_ms().saturating_sub(record.started_at_ms)),
             answer_preview: record.answer_preview.clone(),
-            replied_since_task: None,
-            progress_note: None,
+            replied_since_task: Some(record.replied_since_task),
+            progress_note: record.progress_note.clone(),
             label: (!record.label.is_empty()).then(|| record.label.clone()),
             last_activity_at: Some(record.started_at_ms),
             activity_stale_ms: None,
@@ -783,14 +872,27 @@ impl SupervisorChildSessions {
             rlm_child_id: record.rlm_child_id.clone(),
             session_name: Some(record.session_name.clone()),
             session_dir: Some(record.session_dir.clone()),
-            status: record.status(),
-            settled: record.settled_status.is_some(),
+            status: record.run.status(),
+            settled: !record.run.is_running(),
+            factory_task_busy: if record.factory {
+                record.factory_task_busy
+            } else {
+                None
+            },
             answer_preview: record.answer_preview.clone(),
             answer_text: record.answer_text.clone(),
-            error: record.error.clone(),
-            duration_ms: Some(now_ms().saturating_sub(record.started_at_ms)),
-            tool_use_count: None,
-            replied_since_task: None,
+            error: record.run.error().map(str::to_string),
+            // A settled child's own run time: a parent that collects it late
+            // (a paused factory run) does not count the wait.
+            duration_ms: Some(
+                record
+                    .run
+                    .ended_at_ms()
+                    .unwrap_or_else(now_ms)
+                    .saturating_sub(record.started_at_ms),
+            ),
+            tool_use_count: record.tool_use_count,
+            replied_since_task: Some(record.replied_since_task),
         }
     }
 
@@ -803,6 +905,7 @@ impl SupervisorChildSessions {
             session_dir: Some(deleted.session_dir.clone()),
             status: "cancelled",
             settled: true,
+            factory_task_busy: deleted.factory.then_some(false),
             answer_preview: deleted.answer_preview.clone(),
             answer_text: None,
             error: Some(deleted.error.clone()),
@@ -817,9 +920,16 @@ impl SupervisorChildSessionsInner {
     /// Fire the settle hook off-thread (the settle sites run inside
     /// watcher tasks; the hook owns its own scheduling). The funnel marks
     /// the record settled and wakes the barrier only after the terminal
-    /// notice is delivered.
-    pub(crate) async fn fire_settle_hook(&self, record: &Arc<Mutex<ChildRecord>>) {
-        record.lock().await.settled = true;
+    /// notice is delivered. Returns whether the run is settled: a run that a
+    /// refused cancel rolled back to running fires nothing.
+    pub(crate) async fn fire_settle_hook(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
+        {
+            let mut record = record.lock().await;
+            record.run.apply(RunEvent::Funnel);
+            if !record.run.funnel_fired() {
+                return false;
+            }
+        }
         self.refresh_running().await;
         self.settle_notify.notify_waiters();
         let hook = self
@@ -830,6 +940,7 @@ impl SupervisorChildSessionsInner {
         if let Some(hook) = hook {
             std::thread::spawn(move || hook());
         }
+        true
     }
 
     /// Whether any tracked child run's settle funnel has not fired yet.
@@ -853,6 +964,105 @@ impl SupervisorChildSessionsInner {
         });
     }
 
+    /// The supervisor's pushed worker roster (`list_agent_peers`): one
+    /// in-memory read per roster call, no child-worker round trip. `None`
+    /// when no child is live (settled rows keep their cached values), or
+    /// when the supervisor is unreachable: the rows keep the last observed
+    /// values instead of failing the read.
+    pub(super) async fn child_roster_rows(
+        &self,
+        records: &[Arc<Mutex<ChildRecord>>],
+    ) -> Option<Vec<Value>> {
+        let running = async {
+            for record in records {
+                if record.lock().await.run.is_running() {
+                    return true;
+                }
+            }
+            false
+        }
+        .await;
+        if !running {
+            return None;
+        }
+        let data = self
+            .link
+            .request_success(
+                json!({ "type": "list_agent_peers", "workerToken": self.worker_token }),
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()?;
+        Some(
+            data.get("peers")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Merge both read paths by the worker's captured counter, not response
+    /// arrival. Request order breaks ties within one process generation.
+    pub(super) async fn observe_live_state(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        summary: &Value,
+        request_order: u64,
+        source: ChildObservationSource,
+    ) {
+        let observation = ChildObservation {
+            request_order,
+            worker_instance_id: summary
+                .get("workerInstanceId")
+                .and_then(Value::as_str)
+                .filter(|instance| !instance.is_empty())
+                .map(str::to_string),
+            sequence: summary.get("rosterDeltaSequence").and_then(Value::as_u64),
+            source,
+        };
+        let direct_observation = {
+            let record = record.lock().await;
+            Arc::clone(&record.direct_observation)
+        };
+        // A roster read must not initialize a generation while an older
+        // direct request is in flight, and must never wait behind that request.
+        let _roster_guard = match source {
+            ChildObservationSource::Roster => match direct_observation.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(_) => return,
+            },
+            ChildObservationSource::Direct => None,
+        };
+        let mut record = record.lock().await;
+        if let Some(previous) = &record.live_observation {
+            let fresh = if observation.worker_instance_id == previous.worker_instance_id {
+                match (observation.sequence, previous.sequence) {
+                    (Some(sequence), Some(previous_sequence)) => {
+                        (sequence, source, request_order)
+                            > (previous_sequence, previous.source, previous.request_order)
+                    }
+                    _ => request_order > previous.request_order,
+                }
+            } else {
+                // Only serialized direct reads establish a replacement.
+                source == ChildObservationSource::Direct
+            };
+            if !fresh {
+                return;
+            }
+            if observation.worker_instance_id != previous.worker_instance_id {
+                record.progress_note = None;
+                record.tool_use_count = None;
+            }
+        }
+        if let Some(note) = summary.get("progressNote").and_then(Value::as_str) {
+            record.progress_note = Some(note.to_string());
+        }
+        // An omitted count is zero, including after a session replacement.
+        record.tool_use_count = summary.get("toolUseCount").and_then(Value::as_u64);
+        record.live_observation = Some(observation);
+    }
+
     pub(crate) async fn emit_child_update(&self, record: &Arc<Mutex<ChildRecord>>) {
         let sink = self
             .child_update_sink
@@ -864,7 +1074,7 @@ impl SupervisorChildSessionsInner {
         };
         let row = {
             let mut record = record.lock().await;
-            let status = record.status();
+            let status = record.run.status();
             if record.last_emitted_status == Some(status) {
                 return;
             }
@@ -878,10 +1088,10 @@ impl SupervisorChildSessionsInner {
     /// strictly greater than the one captured at spawn admission). Bounded:
     /// a turn that never settles releases the child anyway.
     pub async fn wait_turn_done(&self, generation: u64) {
-        let mut receiver = self.turn_done.subscribe();
+        let mut receiver = self.parent_turn.subscribe();
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(TURN_DONE_WAIT_SECS),
-            receiver.wait_for(|value| *value > generation),
+            receiver.wait_for(|turn| turn.completed > generation),
         )
         .await;
     }
@@ -933,13 +1143,10 @@ impl SupervisorChildSessionsInner {
 mod host;
 mod lifecycle;
 mod registry;
-mod usage;
-
+mod retirement;
+mod run_state;
 #[cfg(test)]
 mod watch_tests;
-
-#[cfg(test)]
-mod usage_emit_tests;
 
 /// A gated fake supervisor parks each `create` until the test answers,
 /// so the reservation's lifecycle is observable.

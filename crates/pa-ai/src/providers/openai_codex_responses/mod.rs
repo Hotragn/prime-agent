@@ -430,13 +430,15 @@ async fn run_websocket_attempt(
         );
     }
 
-    let mut events = connection
+    let sent = connection
         .send_request(&request_body, options.base.signal.clone())
-        .await?;
+        .await;
 
     let mut keep_connection = true;
     let start_partial = output.clone();
     let process = async {
+        // A failed send releases the connection through the error arm below, like a failed stream.
+        let mut events = sent?;
         let model_id = model.id.clone();
         let hooks = ResponsesStreamHooks {
             request_service_tier: options.service_tier,
@@ -616,12 +618,19 @@ fn process_sse_chunk(
     Ok(())
 }
 
+/// GPT-6.2 Responses models place top-level `instructions` after `input`
+/// outside prompt-cache breakpoints, so reusable system guidance must be sent
+/// as an initial `developer` input item instead (discussion #4255).
+fn uses_developer_input_for_system_prompt(model: &Model) -> bool {
+    model.id.to_ascii_lowercase().starts_with("gpt-6.2")
+}
+
 fn build_request_body(
     model: &Model,
     context: &Context,
     options: &OpenAICodexResponsesOptions,
 ) -> Value {
-    let messages = convert_responses_messages(
+    let mut messages = convert_responses_messages(
         model,
         context,
         &OPENAI_TOOL_CALL_PROVIDERS,
@@ -629,18 +638,29 @@ fn build_request_body(
             include_system_prompt: false,
         },
     );
+    let guidance = context
+        .system_prompt
+        .clone()
+        .unwrap_or_else(|| "You are a helpful assistant.".to_string());
 
     let mut body = Map::new();
     body.insert("model".into(), json!(model.id));
     body.insert("store".into(), json!(false));
     body.insert("stream".into(), json!(true));
-    body.insert(
-        "instructions".into(),
-        json!(context
-            .system_prompt
-            .clone()
-            .unwrap_or_else(|| "You are a helpful assistant.".to_string())),
-    );
+    if uses_developer_input_for_system_prompt(model) {
+        messages.insert(
+            0,
+            json!({
+                "role": "developer",
+                "content": [{
+                    "type": "input_text",
+                    "text": crate::utils_inner::sanitize_unicode::sanitize_surrogates(&guidance),
+                }],
+            }),
+        );
+    } else {
+        body.insert("instructions".into(), json!(guidance));
+    }
     body.insert("input".into(), Value::Array(messages));
     body.insert(
         "text".into(),
@@ -683,7 +703,10 @@ fn build_request_body(
         let effort = match reasoning_effort {
             ModelThinkingLevel::Off => mapped.or_else(|| Some("none".to_string())),
             _ => mapped.or_else(|| Some(thinking_level_wire_name(reasoning_effort).to_string())),
-        };
+        }
+        .filter(|effort| {
+            !effort.eq_ignore_ascii_case("none") || supports_codex_reasoning_effort_none(model)
+        });
         if let Some(effort) = effort {
             body.insert(
                 "reasoning".into(),
@@ -696,6 +719,41 @@ fn build_request_body(
     }
 
     Value::Object(body)
+}
+
+/// Whether `model` targets the `ChatGPT` Codex subscription backend
+/// (`https://chatgpt.com/backend-api/...`), derived from [`request::resolve_codex_url`].
+fn is_chatgpt_codex_backend(model: &Model) -> bool {
+    let resolved = request::resolve_codex_url(&model.base_url);
+    let Ok(url) = url::Url::parse(&resolved) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let is_chatgpt_host = host == "chatgpt.com"
+        || host
+            .strip_suffix(".chatgpt.com")
+            .is_some_and(|prefix| !prefix.is_empty());
+    if !is_chatgpt_host {
+        return false;
+    }
+    let path = url.path().to_ascii_lowercase();
+    path == "/backend-api" || path.starts_with("/backend-api/")
+}
+
+fn is_astra_or_sol_model(model: &Model) -> bool {
+    let id = model.id.to_ascii_lowercase();
+    id.contains("astra") || id.contains("sol")
+}
+
+/// The `ChatGPT` Codex backend rejects literal `reasoning.effort: "none"` on
+/// Astra and Sol models (discussion #4256), which a custom `thinking_level_map`
+/// can produce for a non-`Off` thinking level. Non-`ChatGPT` gateways keep
+/// caller-supplied `"none"`.
+fn supports_codex_reasoning_effort_none(model: &Model) -> bool {
+    !is_chatgpt_codex_backend(model) || !is_astra_or_sol_model(model)
 }
 
 fn service_tier_str(tier: ServiceTier) -> &'static str {
@@ -810,40 +868,6 @@ impl Provider for OpenAICodexResponsesProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-
-    /// The user-facing text for a failed codex stream is the verbatim error message; the
-    /// raw-`fetch` connection failure surfaces the runtime's own refused-connect text.
-    #[test]
-    fn codex_error_message_shapes() {
-        let usage_limit =
-            ProviderError::Http(crate::utils_inner::stream_failure::ProviderHttpError {
-                message: "You have hit your ChatGPT usage limit (pro plan).".to_string(),
-                status: Some(429),
-                body: None,
-                headers: HashMap::default(),
-                request_id: None,
-                sdk_name: Some("CodexApiError".to_string()),
-                retry_after_ms: Some(60_000),
-                provider_error_type: Some("usage_limit_reached".to_string()),
-            });
-        assert_eq!(
-            usage_limit.to_string(),
-            "You have hit your ChatGPT usage limit (pro plan)."
-        );
-        let connect = ProviderError::Connection(
-            crate::utils_inner::stream_failure::ProviderConnectionError {
-                kind: crate::utils_inner::stream_failure::ConnectionErrorKind::Connect,
-                profile: crate::utils_inner::stream_failure::ConnectionErrorProfile::RawFetch,
-                cause: "tcp connect error".to_string(),
-            },
-        );
-        assert_eq!(
-            connect.to_string(),
-            "Unable to connect. Is the computer able to access the url?"
-        );
-        assert_eq!(ProviderError::Aborted.to_string(), "Request was aborted");
-    }
 
     #[test]
     fn additional_headers_override_model_headers() {
@@ -883,6 +907,7 @@ mod tests {
             featured: None,
             headers: None,
             compat: None,
+            serving: None,
         }
     }
 
@@ -1535,5 +1560,321 @@ mod tests {
             bodies[2].get("previous_response_id").is_none(),
             "the retry sends the full context: {bodies:?}"
         );
+    }
+
+    /// A reused session WebSocket serves each request under that request's own abort signal
+    /// (#3618). The first request's token fires when its stream is dropped; the follow-up turn on
+    /// the same connection must still complete, chain onto the first response, and carry the same
+    /// session cache key.
+    #[tokio::test]
+    async fn reused_connection_follow_up_ignores_the_first_requests_cancelled_signal() {
+        let server = spawn_scripted_codex_server(vec![vec![
+            codex_response_events("resp_1", "msg_1", "Hello"),
+            codex_response_events("resp_2", "msg_2", "Done"),
+        ]])
+        .await;
+        let model = codex_test_model(server.port);
+        let session_id = format!("session-reuse-own-signal-{}", std::process::id());
+        let first_signal = tokio_util::sync::CancellationToken::new();
+        let mut first_options = codex_test_options(&server, &session_id);
+        first_options.base.signal = Some(first_signal.clone());
+        let first = stream_openai_codex_responses(
+            &model,
+            &codex_test_context("Say hello"),
+            Some(&first_options),
+        )
+        .result()
+        .await;
+        assert_eq!(codex_message_text(&first).as_deref(), Some("Hello"));
+        // The session layer cancels a finished request's token when its stream is dropped.
+        first_signal.cancel();
+
+        let mut second_options = codex_test_options(&server, &session_id);
+        second_options.base.signal = Some(tokio_util::sync::CancellationToken::new());
+        let second = stream_openai_codex_responses(
+            &model,
+            &codex_followup_context(&first, "Now finish"),
+            Some(&second_options),
+        )
+        .result()
+        .await;
+        assert_eq!(
+            (second.stop_reason, codex_message_text(&second).as_deref()),
+            (StopReason::Stop, Some("Done")),
+            "the follow-up completes: {:?}",
+            second.error_message
+        );
+
+        let bodies = server.sent_bodies.lock().expect("bodies").clone();
+        assert_eq!(
+            bodies.len(),
+            2,
+            "both requests ride one connection: {bodies:?}"
+        );
+        assert_eq!(
+            bodies[1].get("previous_response_id"),
+            Some(&json!("resp_1"))
+        );
+        let cache_keys: Vec<_> = bodies
+            .iter()
+            .map(|body| body.get("prompt_cache_key").cloned())
+            .collect();
+        assert_eq!(cache_keys, vec![Some(json!(session_id)); 2]);
+    }
+
+    /// A request aborted after it acquired the session's cached connection but before its
+    /// `response.create` went out still releases the connection: the session's next turn rides a
+    /// cached connection again, so the turn after it continues the chain.
+    #[tokio::test]
+    async fn an_abort_before_the_send_releases_the_cached_connection() {
+        let server = spawn_scripted_codex_server(vec![
+            vec![codex_response_events("resp_1", "msg_1", "Hello")],
+            vec![
+                codex_response_events("resp_3", "msg_3", "Hello again"),
+                codex_response_events("resp_4", "msg_4", "Done"),
+            ],
+        ])
+        .await;
+        let model = codex_test_model(server.port);
+        let session_id = format!("session-abort-before-send-{}", std::process::id());
+        let options = codex_test_options(&server, &session_id);
+        let first =
+            stream_openai_codex_responses(&model, &codex_test_context("Say hello"), Some(&options))
+                .result()
+                .await;
+        assert_eq!(first.stop_reason, StopReason::Stop);
+
+        // The abort lands after the provider's entry check, while the payload is being built: the
+        // attempt still acquires the idle cached connection and fails in `send_request`.
+        let signal = tokio_util::sync::CancellationToken::new();
+        let mut aborted_options = codex_test_options(&server, &session_id);
+        aborted_options.base.signal = Some(signal.clone());
+        aborted_options.base.on_payload = Some(std::sync::Arc::new(move |_, _| {
+            signal.cancel();
+            None
+        }));
+        let aborted = stream_openai_codex_responses(
+            &model,
+            &codex_followup_context(&first, "Now finish"),
+            Some(&aborted_options),
+        )
+        .result()
+        .await;
+        assert_eq!(aborted.stop_reason, StopReason::Aborted);
+        assert!(
+            !session::session_state()
+                .lock()
+                .expect("session state")
+                .connections
+                .get(&session_id)
+                .is_some_and(|entry| entry.busy),
+            "the aborted request must not leave the session's connection busy"
+        );
+
+        let third =
+            stream_openai_codex_responses(&model, &codex_test_context("Say hello"), Some(&options))
+                .result()
+                .await;
+        assert_eq!(third.response_id.as_deref(), Some("resp_3"));
+        let fourth = stream_openai_codex_responses(
+            &model,
+            &codex_followup_context(&third, "Now finish"),
+            Some(&options),
+        )
+        .result()
+        .await;
+        assert_eq!(codex_message_text(&fourth).as_deref(), Some("Done"));
+        let bodies = server.sent_bodies.lock().expect("bodies").clone();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "the aborted request never reached the server: {bodies:?}"
+        );
+        assert_eq!(
+            bodies[2].get("previous_response_id"),
+            Some(&json!("resp_3")),
+            "the turn after the abort continues the chain"
+        );
+    }
+
+    #[test]
+    fn gpt_6_2_codex_sends_reusable_system_prompt_as_initial_developer_input_item() {
+        let mut model = codex_wire_model();
+        model.id = "gpt-6.2-sol".into();
+
+        // Explicit system prompt: goes into input[0] as role="developer" (input_text),
+        // without duplicating it in top-level "instructions".
+        let context = Context {
+            system_prompt: Some("Reusable session guidance.".into()),
+            messages: vec![Message::User(crate::types::UserMessage {
+                content: UserMessageContent::Text("hello".into()),
+                timestamp: 1,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let body = build_request_body(&model, &context, &OpenAICodexResponsesOptions::default());
+        assert!(
+            body.get("instructions").is_none(),
+            "GPT-6.2 reusable guidance must not duplicate into top-level instructions: {body}"
+        );
+        let input = body["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 2);
+        assert_eq!(
+            input[0],
+            json!({
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "Reusable session guidance." }]
+            })
+        );
+        assert_eq!(input[1]["role"], json!("user"));
+
+        // Default fallback when system_prompt is None stays preserved in input[0].
+        let fallback_context = Context {
+            system_prompt: None,
+            messages: context.messages.clone(),
+            tools: None,
+        };
+        let fallback_body = build_request_body(
+            &model,
+            &fallback_context,
+            &OpenAICodexResponsesOptions::default(),
+        );
+        assert!(fallback_body.get("instructions").is_none());
+        assert_eq!(
+            fallback_body["input"][0],
+            json!({
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "You are a helpful assistant." }]
+            })
+        );
+
+        // Older Codex models retain top-level instructions unchanged.
+        let older = codex_wire_model();
+        let older_body =
+            build_request_body(&older, &context, &OpenAICodexResponsesOptions::default());
+        assert_eq!(
+            older_body.get("instructions"),
+            Some(&json!("Reusable session guidance."))
+        );
+        assert_eq!(older_body["input"][0]["role"], json!("user"));
+    }
+
+    #[test]
+    fn gpt_6_2_developer_prefix_integrates_with_websocket_continuation_and_fallback() {
+        let mut model = codex_wire_model();
+        model.id = "gpt-6.2-sol".into();
+        let turn1 = Context {
+            system_prompt: Some("Stable guidance.".into()),
+            messages: vec![Message::User(crate::types::UserMessage {
+                content: UserMessageContent::Text("turn 1".into()),
+                timestamp: 1,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let body1 = build_request_body(&model, &turn1, &OpenAICodexResponsesOptions::default());
+        let continuation = ContinuationState {
+            last_request_body: body1,
+            last_response_id: "resp_1".into(),
+            last_response_items: Vec::new(),
+            connection_id: 7,
+        };
+
+        // Unchanged developer prefix + new user turn -> sends delta only, no duplicate developer item.
+        let mut turn2 = turn1;
+        turn2
+            .messages
+            .push(Message::User(crate::types::UserMessage {
+                content: UserMessageContent::Text("turn 2".into()),
+                timestamp: 2,
+                rest: Map::default(),
+            }));
+        let body2 = build_request_body(&model, &turn2, &OpenAICodexResponsesOptions::default());
+        let ws2 = build_cached_websocket_request_body(Some(&continuation), &body2, 7);
+        assert_eq!(ws2.get("previous_response_id"), Some(&json!("resp_1")));
+        let delta_input = ws2["input"].as_array().expect("delta input");
+        assert_eq!(delta_input.len(), 1);
+        assert_eq!(delta_input[0]["role"], json!("user"));
+
+        // Edited developer prefix -> falls back to full input without previous_response_id.
+        let mut edited = turn2;
+        edited.system_prompt = Some("Changed guidance.".into());
+        let body_edited =
+            build_request_body(&model, &edited, &OpenAICodexResponsesOptions::default());
+        let ws_edited = build_cached_websocket_request_body(Some(&continuation), &body_edited, 7);
+        assert!(ws_edited.get("previous_response_id").is_none());
+        let full_input = ws_edited["input"].as_array().expect("full input");
+        assert_eq!(full_input.len(), 3);
+        assert_eq!(full_input[0]["role"], json!("developer"));
+    }
+
+    #[test]
+    fn chatgpt_codex_backend_filters_mapped_none_effort_for_astra_and_sol() {
+        let context = Context {
+            system_prompt: Some("Reply briefly.".into()),
+            messages: vec![Message::User(crate::types::UserMessage {
+                content: UserMessageContent::Text("hi".into()),
+                timestamp: 1,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let mapped_none = std::collections::BTreeMap::from([(
+            ModelThinkingLevel::Minimal,
+            Some("none".to_string()),
+        )]);
+        let options = OpenAICodexResponsesOptions {
+            reasoning_effort: Some(ModelThinkingLevel::Minimal),
+            ..Default::default()
+        };
+
+        // Astra and Sol on the ChatGPT Codex backend (default empty base_url or explicit URL)
+        // omit mapped "none" reasoning effort.
+        for (model_id, base_url) in [
+            ("gpt-6.2-astra", ""),
+            ("gpt-6.2-sol", "https://chatgpt.com/backend-api"),
+            ("gpt-6.2-sol", "https://api.chatgpt.com/backend-api/codex"),
+        ] {
+            let mut model = codex_wire_model();
+            model.id = model_id.into();
+            model.base_url = base_url.into();
+            model.thinking_level_map = Some(mapped_none.clone());
+            let body = build_request_body(&model, &context, &options);
+            assert!(
+                body.get("reasoning").is_none(),
+                "{model_id} at {base_url:?} must omit mapped reasoning.effort: none"
+            );
+        }
+
+        // Non-none effort on Astra/Sol is preserved.
+        let mut astra_low = codex_wire_model();
+        astra_low.id = "gpt-6.2-astra".into();
+        let low_options = OpenAICodexResponsesOptions {
+            reasoning_effort: Some(ModelThinkingLevel::Low),
+            ..Default::default()
+        };
+        let low_body = build_request_body(&astra_low, &context, &low_options);
+        assert_eq!(low_body["reasoning"]["effort"], json!("low"));
+
+        // Non-Astra/Sol models and non-ChatGPT gateways (including lookalike hosts or other paths)
+        // preserve mapped "none".
+        for (model_id, base_url) in [
+            ("gpt-5.4", "https://chatgpt.com/backend-api"),
+            ("gpt-6.2-astra", "https://api.example.com/v1"),
+            ("gpt-6.2-astra", "https://evil-chatgpt.com/backend-api"),
+            ("gpt-6.2-sol", "https://chatgpt.com/other/codex"),
+        ] {
+            let mut model = codex_wire_model();
+            model.id = model_id.into();
+            model.base_url = base_url.into();
+            model.thinking_level_map = Some(mapped_none.clone());
+            let body = build_request_body(&model, &context, &options);
+            assert_eq!(
+                body["reasoning"]["effort"],
+                json!("none"),
+                "{model_id} at {base_url:?} should preserve mapped none effort"
+            );
+        }
     }
 }

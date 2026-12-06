@@ -327,6 +327,78 @@ fn packaged_binary_reports_manifest_version() {
     );
 }
 
+#[test]
+fn packaged_model_list_without_credentials_points_at_shipped_readme() {
+    let _guard = serial_lock();
+    let dir = tempfile::TempDir::new().expect("stage dir");
+    let staged = dir.path();
+    stage_packaged_layout(staged, false);
+    let box_ = sandbox();
+    let mut command = Command::new(staged.join(packaged_binary_name()));
+    command
+        .env_clear()
+        .env("HOME", box_.home.path())
+        .env("PRIME_AGENT_CODING_AGENT_DIR", &box_.agent_dir)
+        .env("DO_NOT_TRACK", "1")
+        .env("PI_OFFLINE", "1")
+        .current_dir(&box_.cwd)
+        .args(["model", "list"]);
+    for key in ["PATH", "SYSTEMROOT", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let output = command
+        .output()
+        .expect("run packaged prime-agent model list");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected_readme = staged.join("README.md");
+    assert!(
+        expected_readme.is_file(),
+        "staged layout must ship README.md"
+    );
+    assert!(
+        stdout.contains(
+            "No models available. Use /login to log into a provider via OAuth or API key. See:"
+        ),
+        "missing login guidance: {stdout}"
+    );
+    assert!(
+        !stdout.contains("providers.md") && !stdout.contains("models.md"),
+        "removed docs paths must not appear: {stdout}"
+    );
+    let paths: Vec<&str> = stdout
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        paths.len(),
+        1,
+        "expected one shipped README path in stdout: {stdout}"
+    );
+    let printed = Path::new(paths[0]);
+    assert!(
+        printed.is_file(),
+        "printed README path must exist on disk: {}",
+        printed.display()
+    );
+    assert_eq!(
+        printed.canonicalize().expect("canonical printed README"),
+        expected_readme
+            .canonicalize()
+            .expect("canonical expected README"),
+        "expected shipped README path in stdout: {stdout}"
+    );
+}
+
 /// A missing sidecar (broken install) surfaces the actionable failure, not a raw uv/pip error.
 #[test]
 fn missing_sidecar_reports_actionable_bootstrap_error() {
@@ -667,14 +739,15 @@ fn packaging_dry_run_produces_artifact() {
     } else {
         (env!("CARGO_BIN_EXE_prime-agent").into(), None, None)
     };
-    // The platform tag the packer derives on this host: linux-x64 on the
-    // linux CI host, win32-x64 on the windows-latest battery (the channel
-    // alias, never a bare `windows-x64` — the naming the update reader's
-    // manifest contract requires).
-    let host_platform = if cfg!(windows) {
-        "win32-x64"
-    } else {
-        "linux-x64"
+    // The platform tag the packer derives on this host (`release_platform`):
+    // linux-x64 on the linux CI host, win32-x64 on the windows-latest battery
+    // (the channel alias, never a bare `windows-x64` — the naming the update
+    // reader's manifest contract requires), darwin-<arch> on a macOS dev host.
+    let host_platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", _) => "win32-x64",
+        ("macos", "aarch64") => "darwin-arm64",
+        ("macos", _) => "darwin-x64",
+        _ => "linux-x64",
     };
     let staged_binary_name = if cfg!(windows) {
         "prime-agent.exe"

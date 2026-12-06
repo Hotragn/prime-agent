@@ -12,6 +12,9 @@ pub(crate) enum ClickAction {
     /// Toggle the card at this chat-entry index (an expandable
     /// transcript row).
     ToggleCardExpansion(usize),
+    /// Toggle the edit diff rows of the python card at this chat-entry
+    /// index (its diff summary and diff rows).
+    ToggleEditDiffs(usize),
     /// Place the caret at the clicked cell: `row` indexes the editor's
     /// visible content rows, `col` is relative to the row's text start.
     PlaceCaret {
@@ -36,8 +39,13 @@ pub(crate) enum ClickAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WindowSection {
     pub(super) entry: usize,
+    /// The entry's own row shown at window row `from`.
+    pub(super) first: usize,
     pub(super) from: usize,
     pub(super) to: usize,
+    /// Cached entry-local `[start, end)` span of a python card's edit summary
+    /// and diff rows (projected once at compose time; `(0, 0)` when absent).
+    pub(super) edit_diff_rows: (usize, usize),
 }
 
 /// The editor content rows' dock geometry, recorded at compose time:
@@ -134,8 +142,21 @@ impl ClickSurface {
         }
     }
 
-    pub(super) fn record_window_section(&mut self, entry: usize, from: usize, to: usize) {
-        self.window_sections.push(WindowSection { entry, from, to });
+    pub(super) fn record_window_section(
+        &mut self,
+        entry: usize,
+        first: usize,
+        from: usize,
+        to: usize,
+        edit_diff_rows: std::ops::Range<usize>,
+    ) {
+        self.window_sections.push(WindowSection {
+            entry,
+            first,
+            from,
+            to,
+            edit_diff_rows: (edit_diff_rows.start, edit_diff_rows.end),
+        });
     }
 
     pub(super) fn note_frame(
@@ -160,7 +181,8 @@ impl ClickSurface {
 
 impl AgentView {
     /// The click target covering one screen cell of the last composed frame: `None` when not
-    /// clickable; no transcript geometry is resolved here.
+    /// clickable; no transcript geometry is resolved here (a python card row counts only that
+    /// card's own rows, to find its edit diff rows).
     pub(crate) fn click_target_at(
         &self,
         screen_row: usize,
@@ -251,6 +273,7 @@ impl AgentView {
             target,
             Some(
                 ClickAction::ToggleCardExpansion(_)
+                    | ClickAction::ToggleEditDiffs(_)
                     | ClickAction::OpenDockGroup(_)
                     | ClickAction::OpenAgentsView
             )
@@ -271,8 +294,9 @@ impl AgentView {
     /// visible tool card, bash card, or TS `Clickable` custom row
     /// (agent message, shell completion, compaction summary,
     /// refinement outcome, skill invocation, injected prompt) toggles
-    /// that row's own expansion. Other rows (user, assistant, status,
-    /// slash, panels) are not clickable.
+    /// that row's own expansion; a python card's edit summary and diff
+    /// rows toggle only its diff rows. Other rows (user, assistant,
+    /// status, slash, panels) are not clickable.
     fn transcript_click_target(&self, window_row: usize) -> Option<ClickAction> {
         let section = self
             .click
@@ -280,6 +304,12 @@ impl AgentView {
             .iter()
             .find(|section| window_row >= section.from && window_row < section.to)?;
         let entry = self.chat.get(section.entry)?;
+        if matches!(entry, ChatEntry::Tool(_)) {
+            let row = section.first + window_row - section.from;
+            if row >= section.edit_diff_rows.0 && row < section.edit_diff_rows.1 {
+                return Some(ClickAction::ToggleEditDiffs(section.entry));
+            }
+        }
         (matches!(
             entry,
             ChatEntry::Tool(_)
@@ -510,14 +540,16 @@ mod tests {
         assert_eq!(view.click_target_at(card_row, 2), None);
     }
 
-    /// The dock's own surfaces, with an empty group still clickable.
-    fn dock_frame(focused: crate::chrome::ActivityGroup) -> AgentView {
+    /// The dock's own surfaces, with an empty group still clickable: collapsed, or expanded with
+    /// the `focused` group selected.
+    fn dock_frame(focused: Option<crate::chrome::ActivityGroup>) -> AgentView {
         let mut view = view();
         view.chrome.show_manage = true;
         view.chrome.activity = Some(crate::chrome::ActivityDock {
             heartbeats: 1,
-            selected: focused,
-            focused: true,
+            heartbeats_active: vec!["5m canary".to_string()],
+            selected: focused.unwrap_or_default(),
+            focused: focused.is_some(),
             ..Default::default()
         });
         view.editor.set_text("hello world");
@@ -541,7 +573,7 @@ mod tests {
 
     #[test]
     fn the_dock_groups_and_the_manage_hint_resolve_click_targets() {
-        let view = dock_frame(crate::chrome::ActivityGroup::Heartbeats);
+        let view = dock_frame(None);
         let (_, heartbeats) = region_span(
             &view,
             &ClickAction::OpenDockGroup(crate::chrome::ActivityGroup::Heartbeats),
@@ -591,7 +623,7 @@ mod tests {
 
     #[test]
     fn the_hover_tracks_the_dock_surfaces_row_level() {
-        let mut view = dock_frame(crate::chrome::ActivityGroup::Heartbeats);
+        let mut view = dock_frame(None);
         let (group_row, heartbeats) = region_span(
             &view,
             &ClickAction::OpenDockGroup(crate::chrome::ActivityGroup::Heartbeats),
@@ -611,14 +643,42 @@ mod tests {
         assert_eq!(view.hover_pos, None);
     }
 
-    /// The dock's hover affordance (operator directive 2026-09-29): the hovered segment carries
-    /// the ONE light band over its own cells; the focused group's selection band stays.
+    /// The expanded dock: every group's whole row is its click surface, one row per group.
+    #[test]
+    fn the_expanded_dock_rows_resolve_click_targets() {
+        let view = dock_frame(Some(crate::chrome::ActivityGroup::Heartbeats));
+        let groups = [
+            crate::chrome::ActivityGroup::Subagents,
+            crate::chrome::ActivityGroup::Heartbeats,
+            crate::chrome::ActivityGroup::Bash,
+        ];
+        let (top, _) = region_span(&view, &ClickAction::OpenDockGroup(groups[0]));
+        for (offset, group) in groups.into_iter().enumerate() {
+            let (row, cols) = region_span(&view, &ClickAction::OpenDockGroup(group));
+            assert_eq!(
+                (row, cols),
+                (top + offset, 0..80),
+                "{group:?} owns its whole row"
+            );
+            assert_eq!(
+                view.click_target_at(row, 79),
+                Some(ClickAction::OpenDockGroup(group))
+            );
+        }
+    }
+
+    /// The dock's hover affordance (operator directive 2026-09-29): the hovered row carries the
+    /// ONE light band; the selected row's band stays.
     #[test]
     fn the_dock_hover_paints_the_one_band_and_never_demotes_the_selection() {
-        let mut view = dock_frame(crate::chrome::ActivityGroup::Heartbeats);
-        let (group_row, subagents) = region_span(
+        let mut view = dock_frame(Some(crate::chrome::ActivityGroup::Heartbeats));
+        let (subagents_row, subagents) = region_span(
             &view,
             &ClickAction::OpenDockGroup(crate::chrome::ActivityGroup::Subagents),
+        );
+        let (heartbeats_row, heartbeats) = region_span(
+            &view,
+            &ClickAction::OpenDockGroup(crate::chrome::ActivityGroup::Heartbeats),
         );
         let (hint_row, hint) = region_span(&view, &ClickAction::OpenAgentsView);
         let light = view.theme.hover_row_style().bg;
@@ -627,40 +687,37 @@ mod tests {
             gray, light,
             "the selection paints the hover's own color — the one-color ruling"
         );
-        // Hover the EMPTY subagents segment while the heartbeats group
-        // holds the focused selection.
-        assert!(view.note_hover(group_row, subagents.start));
-        let hovered = view.render_frame(80, 24);
-        let row_text = hovered[group_row]
-            .iter()
-            .map(|span| span.content.as_str())
-            .collect::<String>();
-        assert!(row_text.contains("subagents"), "the dock row renders");
-        let band = |cols: &std::ops::Range<usize>| {
+        let band = |frame: &Vec<crate::Line>, row: usize, cols: &std::ops::Range<usize>| {
             let mut col = 0usize;
             let mut cells = Vec::new();
-            for span in &hovered[group_row] {
+            for span in &frame[row] {
                 let width = crate::width::str_width(&span.content);
-                let covered = col.max(cols.start) < (col + width).min(cols.end);
-                if covered {
+                if col.max(cols.start) < (col + width).min(cols.end) {
                     cells.push(span.style.bg);
                 }
                 col += width;
             }
             cells
         };
+        // Hover the EMPTY subagents row while the heartbeats row holds the selection.
+        assert!(view.note_hover(subagents_row, subagents.start));
+        let hovered = view.render_frame(80, 24);
+        let row_text = hovered[subagents_row]
+            .iter()
+            .map(|span| span.content.as_str())
+            .collect::<String>();
+        assert!(row_text.contains("subagents"), "the subagents row renders");
         assert!(
-            band(&subagents).iter().all(|bg| *bg == light),
-            "the hovered group's cells carry the light hover band"
+            band(&hovered, subagents_row, &subagents)
+                .iter()
+                .all(|bg| *bg == light),
+            "the hovered row carries the light hover band"
         );
-        let heartbeats = region_span(
-            &view,
-            &ClickAction::OpenDockGroup(crate::chrome::ActivityGroup::Heartbeats),
-        )
-        .1;
         assert!(
-            band(&heartbeats).iter().all(|bg| *bg == gray),
-            "the focused group's cells keep the selection band under the hover"
+            band(&hovered, heartbeats_row, &heartbeats)
+                .iter()
+                .all(|bg| *bg == gray),
+            "the selected row keeps the selection band under the hover"
         );
         assert!(view.note_hover(hint_row, hint.start));
         let hovered = view.render_frame(80, 24);
@@ -672,28 +729,22 @@ mod tests {
             hint_cells.iter().any(|span| span.style.bg == light),
             "the hovered hint carries the light band: {hint_cells:?}"
         );
-        // A hover onto the FOCUSED group keeps the selection band: the
-        // paint skips cells that already carry a background.
-        assert!(view.note_hover(group_row, heartbeats.start));
+        // A hover onto the SELECTED row keeps its band.
+        assert!(view.note_hover(heartbeats_row, heartbeats.start));
         let hovered = view.render_frame(80, 24);
-        let mut col = 0usize;
-        let mut kept = true;
-        for span in &hovered[group_row] {
-            let width = crate::width::str_width(&span.content);
-            let covered = col.max(heartbeats.start) < (col + width).min(heartbeats.end);
-            if covered && span.style.bg != gray {
-                kept = false;
-            }
-            col += width;
-        }
-        assert!(kept, "the hovered focused group keeps its band");
+        assert!(
+            band(&hovered, heartbeats_row, &heartbeats)
+                .iter()
+                .all(|bg| *bg == gray),
+            "the hovered selected row keeps its band"
+        );
     }
 
-    /// The dock's groups share one row: a hover moving onto another
+    /// The collapsed dock's groups share one row: a hover moving onto another
     /// segment ON THE SAME ROW is a change (the band follows).
     #[test]
     fn the_hover_follows_the_mouse_across_the_dock_row() {
-        let mut view = dock_frame(crate::chrome::ActivityGroup::Heartbeats);
+        let mut view = dock_frame(None);
         let (group_row, subagents) = region_span(
             &view,
             &ClickAction::OpenDockGroup(crate::chrome::ActivityGroup::Subagents),
@@ -758,5 +809,83 @@ mod tests {
         );
         assert_eq!(view.click_target_at(12 + 2 + 6, 1), None);
         assert_eq!(view.click_target_at(12 + 2, 1), None);
+    }
+
+    #[test]
+    fn edit_summary_spacer_row_is_excluded_and_hover_uses_cached_rows() {
+        let mut view = view();
+        let card = ToolCallCard {
+            id: "py-edit-1".to_string(),
+            name: "python_repl".to_string(),
+            args: serde_json::json!({
+                "code": "await edit.run('a.rs', 'old', 'new')"
+            }),
+            result: Some(crate::tool_card::ToolResultView {
+                content: vec![serde_json::json!({ "type": "text", "text": "Edited a.rs" })],
+                details: serde_json::json!({
+                    "diffs": [{
+                        "path": "a.rs",
+                        "diff": "-old\n+new",
+                    }]
+                }),
+                is_error: false,
+            }),
+            ..Default::default()
+        };
+        view.push_entry(ChatEntry::Tool(Box::new(card)));
+        // Expand the card so the code block is visible and `render_diffs`
+        // inserts its leading blank spacer row before `╰─ a.rs +1 -1`.
+        view.toggle_card_expansion(0);
+        let frame = view.render_frame(60, 24);
+
+        let row_text = |screen_row: usize| -> String {
+            frame[screen_row]
+                .iter()
+                .map(|span| span.content.as_str())
+                .collect()
+        };
+        let section = view
+            .click
+            .window_sections
+            .iter()
+            .find(|section| section.entry == 0)
+            .copied()
+            .expect("python edit card section visible");
+        let summary_row = (section.from..section.to)
+            .map(|window_row| view.click.window_screen_start + window_row)
+            .find(|&screen_row| row_text(screen_row).contains("╰─ a.rs"))
+            .expect("edit summary row rendered");
+        let spacer_row = summary_row - 1;
+        assert!(
+            row_text(spacer_row).trim().is_empty(),
+            "expected blank spacer row immediately above edit summary, got {:?}",
+            row_text(spacer_row)
+        );
+
+        // Reset the test measure counter after frame composition: subsequent
+        // hover sweeps and click hit-tests must not re-measure the card.
+        super::super::geometry::EDIT_DIFF_MEASURES.with(|count| count.set(0));
+
+        assert_eq!(
+            view.click_target_at(spacer_row, 2),
+            Some(ClickAction::ToggleCardExpansion(0)),
+            "blank spacer row above edit summary must not toggle edit diffs"
+        );
+        assert_eq!(
+            view.click_target_at(summary_row, 4),
+            Some(ClickAction::ToggleEditDiffs(0)),
+            "edit summary row itself must toggle edit diffs"
+        );
+        // Sweep hover across the card header, spacer, and summary rows.
+        assert!(view.note_hover(spacer_row, 2));
+        assert!(view.note_hover(summary_row, 4));
+        assert!(!view.note_hover(summary_row, 8));
+        assert!(view.note_hover(spacer_row, 2));
+
+        let measures = super::super::geometry::EDIT_DIFF_MEASURES.with(std::cell::Cell::get);
+        assert_eq!(
+            measures, 0,
+            "hover and click hit-tests must use cached WindowSection edit_diff_rows without re-measuring"
+        );
     }
 }

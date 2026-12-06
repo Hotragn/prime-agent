@@ -3,14 +3,15 @@
 //! One session-addressed command reaches this session's kernel factory
 //! executor (the bridge registered by the pa-core session engine): the
 //! payload's `action` rides the out-of-band kernel frame, and the kernel's
-//! reply returns verbatim (the run registry stays kernel-owned). The
+//! reply returns verbatim (the run registry stays kernel-owned); the
+//! unscoped graph also carries the session's stored spec count. The
 //! `run` action's model preflight (the allowlist pin, request auth)
 //! happens in the session engine before the frame — a doomed run fails
 //! before any child spawns.
 
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Worker;
@@ -26,6 +27,17 @@ pub(crate) fn factory_lane_enabled(agent_dir: &Path) -> bool {
         agent_dir,
     )
     .get_factory_enabled()
+}
+
+/// A session's own stored factory specs: the factory entries of its local harness store, read
+/// from disk without a kernel. The global store and the runtime's shared library machines are
+/// every session's, so they never count.
+pub(crate) fn stored_factory_spec_count(session_artifact_dir: &Path) -> usize {
+    pa_core::refinement::get_local_harness_state_dir(Some(session_artifact_dir)).map_or(0, |dir| {
+        pa_core::refinement::load_harness_state(&dir, pa_core::refinement::HarnessScope::Local)
+            .entries[&pa_core::refinement::RefinementKind::Factory]
+            .len()
+    })
 }
 
 /// The capabilities a hello advertises: the default set, minus the
@@ -44,7 +56,8 @@ impl Worker {
     /// `factory_activity`: one factory action over this session's kernel.
     /// The arm mirrors `handle_kernel_bash_activity`: the engine owns the
     /// kernel scope, and a missing session answers with the same "Kernel
-    /// is not running" refusal.
+    /// is not running" refusal — except the unscoped graph, which still
+    /// answers the session's stored specs.
     pub(crate) async fn handle_factory_activity(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("factory_activity") {
             return response;
@@ -66,27 +79,259 @@ impl Worker {
             .and_then(Value::as_str)
             .map(str::to_string);
         let timeout_ms = payload.get("timeoutMs").and_then(Value::as_u64);
-        let Some(engine) = &self.agent_engine else {
-            return response_failure(
-                None,
-                "factory_activity",
-                pa_types::daemon::KERNEL_NOT_RUNNING_MESSAGE,
-                None,
-            );
+        // The machines page's list reads the library from disk (the one Rust
+        // scan): no kernel, no core session. The kernel's factory gate never
+        // sees this read, so it refuses here while the factory is disabled;
+        // the settings read and the scan both stay off the executor.
+        if action == "library" && spec_id.is_none() {
+            let agent_dir = self.config.agent_dir.clone();
+            let listed = tokio::task::spawn_blocking(move || {
+                factory_lane_enabled(&agent_dir).then(|| {
+                    pa_core::session_engine::factory_host::machine_library(&agent_dir).to_json()
+                })
+            })
+            .await;
+            return match listed {
+                Ok(Some(listed)) => response_success(None, "factory_activity", Some(listed)),
+                Ok(None) => response_failure(
+                    None,
+                    "factory_activity",
+                    pa_core::refinement::FACTORY_DISABLED_MESSAGE,
+                    None,
+                ),
+                Err(error) => response_failure(
+                    None,
+                    "factory_activity",
+                    &format!("machine library scan failed: {error}"),
+                    None,
+                ),
+            };
+        }
+        let reply = match &self.agent_engine {
+            Some(engine) => {
+                engine
+                    .factory_activity(
+                        &action,
+                        run_id.as_deref(),
+                        spec_id.as_deref(),
+                        timeout_ms,
+                        payload.get("entry"),
+                        payload.get("instance"),
+                    )
+                    .await
+            }
+            None => Err(anyhow::anyhow!(
+                pa_types::daemon::KERNEL_NOT_RUNNING_MESSAGE
+            )),
         };
-        match engine
-            .factory_activity(&action, run_id.as_deref(), spec_id.as_deref(), timeout_ms)
-            .await
-        {
-            Ok(result) => response_success(None, "factory_activity", Some(result)),
+        // The unscoped graph (the dock's and the agents view's poll) and
+        // the overview's arming-free peek both list runs: a live session
+        // without a kernel (not booted yet, or passivated) answers them
+        // with no runs instead of the refusal.
+        let lists_runs =
+            matches!(action.as_str(), "graph" | "peek") && run_id.is_none() && spec_id.is_none();
+        let reply = match reply {
+            Err(error)
+                if lists_runs
+                    && error.to_string() == pa_types::daemon::KERNEL_NOT_RUNNING_MESSAGE =>
+            {
+                Ok(json!({ "runs": [] }))
+            }
+            reply => reply,
+        };
+        match reply {
+            Ok(mut result) => {
+                // The graph (the dock's and the agents view's poll) also
+                // carries the session's stored specs: durable harness entries.
+                if action == "graph" && run_id.is_none() && spec_id.is_none() {
+                    match self.stored_factory_specs().await {
+                        Ok(count) => result["factorySpecs"] = json!(count),
+                        Err(error) => {
+                            return response_failure(
+                                None,
+                                "factory_activity",
+                                &format!("{error:#}"),
+                                None,
+                            )
+                        }
+                    }
+                }
+                response_success(None, "factory_activity", Some(result))
+            }
             Err(error) => response_failure(None, "factory_activity", &format!("{error:#}"), None),
         }
+    }
+
+    /// This session's stored factory specs; an in-memory session has none.
+    async fn stored_factory_specs(&self) -> anyhow::Result<usize> {
+        let artifacts = {
+            let core = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            core.store.as_ref().and_then(|store| {
+                crate::scheduled_jobs::session_artifact_dir(&store.path, store.session_id())
+            })
+        };
+        // Harness files may live on slow storage. Keep reads and JSON parsing
+        // off the async executor used by the worker's dispatch loop.
+        tokio::task::spawn_blocking(move || {
+            artifacts.as_deref().map_or(0, stored_factory_spec_count)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("factory spec reader failed: {error}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A live session without a kernel (not booted yet, or passivated) still answers the unscoped
+    /// graph: no runs, and its own stored specs from its local harness store — never the global
+    /// store's.
+    #[tokio::test]
+    async fn a_live_session_without_a_kernel_answers_its_stored_specs() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions dir");
+        let agent_dir = dir.path().join("agent");
+        let worker = Worker::new(
+            crate::worker::WorkerConfig {
+                socket_path: dir.path().join("worker.sock"),
+                supervisor_socket_path: std::path::PathBuf::new(),
+                token: "token".to_string(),
+                worker_instance_id: String::new(),
+                active_session_id: "no-kernel".to_string(),
+                agent_dir: agent_dir.clone(),
+                recovery_journal_path: dir.path().join("recovery.jsonl"),
+                telemetry_disabled: Some(true),
+                script: Some(serde_json::json!({ "responses": [] })),
+            },
+            None,
+        );
+        let created = worker
+            .dispatch(
+                "create",
+                &serde_json::json!({ "cwd": "/tmp", "sessionDir": sessions }),
+            )
+            .await;
+        assert!(created.success, "{created:?}");
+        let artifacts = {
+            let core = worker.core.lock().unwrap();
+            let store = core.store.as_ref().expect("persisted session");
+            crate::scheduled_jobs::session_artifact_dir(&store.path, store.session_id())
+        };
+        crate::test_support::write_factory_specs(
+            &pa_core::refinement::get_local_harness_state_dir(artifacts.as_deref())
+                .expect("local harness dir"),
+            &["a", "b"],
+        );
+        crate::test_support::write_factory_specs(
+            &pa_core::refinement::get_global_harness_state_dir(&agent_dir),
+            &["shared"],
+        );
+        let graph = worker
+            .dispatch(
+                "factory_activity",
+                &serde_json::json!({ "action": "graph" }),
+            )
+            .await;
+        assert!(graph.success, "{graph:?}");
+        assert_eq!(
+            graph.data,
+            Some(serde_json::json!({ "runs": [], "factorySpecs": 2 }))
+        );
+        #[cfg(unix)]
+        {
+            let harness = pa_core::refinement::get_local_harness_state_dir(artifacts.as_deref())
+                .expect("local harness dir");
+            let state_path = pa_core::refinement::get_harness_state_path(&harness);
+            let payload = serde_json::json!({ "action": "graph" });
+            let slow_graph = crate::test_support::assert_async_file_read(
+                &state_path,
+                worker.dispatch("factory_activity", &payload),
+            )
+            .await;
+            assert_eq!(
+                slow_graph.data,
+                Some(serde_json::json!({ "runs": [], "factorySpecs": 2 }))
+            );
+        }
+        let _ = worker.dispatch("kill", &serde_json::json!({})).await;
+    }
+
+    /// The machines page's list reads the library from disk: a session with
+    /// no kernel lists the user level's machine with its source, and the list
+    /// refuses while the factory is disabled.
+    #[tokio::test]
+    async fn the_library_list_answers_without_a_kernel() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions dir");
+        let agent_dir = dir.path().join("agent");
+        let machine = agent_dir.join("machines/list-probe");
+        std::fs::create_dir_all(machine.join("prompts")).expect("machine dir");
+        std::fs::write(
+            machine.join("machine.toml"),
+            "format = 1\nname = \"list-probe\"\nversion = 1\ndescription = \"Probe.\"\n\n[states.go]\nentry = true\nagent = { prompt = \"prompts/go.md\" }\n",
+        )
+        .expect("machine.toml");
+        std::fs::write(machine.join("prompts/go.md"), "Go.\n").expect("prompt");
+        let worker = Worker::new(
+            crate::worker::WorkerConfig {
+                socket_path: dir.path().join("worker.sock"),
+                supervisor_socket_path: std::path::PathBuf::new(),
+                token: "token".to_string(),
+                worker_instance_id: String::new(),
+                active_session_id: "library-list".to_string(),
+                agent_dir: agent_dir.clone(),
+                recovery_journal_path: dir.path().join("recovery.jsonl"),
+                telemetry_disabled: Some(true),
+                script: Some(serde_json::json!({ "responses": [] })),
+            },
+            None,
+        );
+        let created = worker
+            .dispatch(
+                "create",
+                &serde_json::json!({ "cwd": "/tmp", "sessionDir": sessions }),
+            )
+            .await;
+        assert!(created.success, "{created:?}");
+        let payload = serde_json::json!({ "action": "library" });
+        let list = || worker.dispatch("factory_activity", &payload);
+        // The factory is off by default: the list refuses like the kernel.
+        let refused = list().await;
+        assert_eq!(
+            refused.error.as_deref(),
+            Some(pa_core::refinement::FACTORY_DISABLED_MESSAGE),
+            "{refused:?}"
+        );
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"factory": {"enabled": true}}"#,
+        )
+        .expect("write settings");
+        let listed = list().await;
+        assert!(listed.success, "{listed:?}");
+        let data = listed.data.expect("list data");
+        let row = data["machines"]
+            .as_array()
+            .expect("machines")
+            .iter()
+            .find(|row| row["name"] == "list-probe")
+            .expect("the user machine is listed");
+        assert_eq!(
+            (&row["source"], &row["kind"], &row["description"]),
+            (
+                &serde_json::json!("user"),
+                &serde_json::json!("directory"),
+                &serde_json::json!("Probe.")
+            )
+        );
+        let _ = worker.dispatch("kill", &serde_json::json!({})).await;
+    }
 
     /// The opt-in default: no settings file, no factory lane.
     #[test]

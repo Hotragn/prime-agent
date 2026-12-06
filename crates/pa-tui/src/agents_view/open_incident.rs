@@ -3,7 +3,7 @@
 //! structured-log poll, the dismissal, and the panel render).
 use super::{
     ancestor_session_ids, has_session_children, scope_ancestors, AgentsViewMode, AgentsViewRow,
-    Line, OpenedRow, PathBuf, RowKind, SessionSelection, Value, ANCHOR_LOADING_HINT,
+    Line, OpenedRow, RowKind, SessionPanel, SessionSelection, Value, ANCHOR_LOADING_HINT,
 };
 
 impl AgentsViewMode {
@@ -19,8 +19,21 @@ impl AgentsViewMode {
             RowKind::SubagentSummary => self.toggle_subagent_list(&row),
             RowKind::Subagent => self.open_subagent_row(&row),
             RowKind::Agent => self.open_row(&row, Vec::new()),
+            RowKind::PersistentShell => self.open_persistent_shell(&row),
             // A program row is read-only context: the open action never fires on it.
             RowKind::Code => {}
+            RowKind::Shells => {
+                self.open_activity_line(&row, SessionPanel::Shells { shell_id: None });
+            }
+            RowKind::FactoryRuns => {
+                self.open_activity_line(
+                    &row,
+                    SessionPanel::FactoryRuns {
+                        row: None,
+                        node: None,
+                    },
+                );
+            }
         }
     }
 
@@ -30,10 +43,13 @@ impl AgentsViewMode {
         let row = self.rows.get(self.selected)?;
         let target = match row.kind {
             RowKind::Agent => row.identity.as_str(),
-            RowKind::SubagentSummary | RowKind::Subagent => row.parent_identity.as_deref()?,
+            RowKind::SubagentSummary
+            | RowKind::Subagent
+            | RowKind::Shells
+            | RowKind::FactoryRuns => row.parent_identity.as_deref()?,
             // Unreachable (code rows are not selectable), exhaustive by
-            // the match rule.
-            RowKind::Code => return None,
+            // the match rule; a shell row has no subagents.
+            RowKind::Code | RowKind::PersistentShell => return None,
         };
         self.rows.iter().find(|row| {
             row.kind == RowKind::SubagentSummary && row.parent_identity.as_deref() == Some(target)
@@ -88,8 +104,7 @@ impl AgentsViewMode {
     /// the tree re-expands to the row when the chat returns to the view.
     pub(super) fn open_subagent_row(&mut self, row: &AgentsViewRow) {
         let ancestors = ancestor_session_ids(&self.rows, row.parent_identity.as_deref());
-        if row.summary.get("activeSessionId").is_some() || row.summary.get("sessionFile").is_some()
-        {
+        if SessionSelection::open_summary(&row.summary).is_some() {
             self.open_row(row, ancestors);
             return;
         }
@@ -108,6 +123,53 @@ impl AgentsViewMode {
             Some("Child session is unavailable; opened its parent instead".to_string()),
             Some(row.identity.clone()),
         );
+    }
+
+    /// Open an activity line's node with the line's panel requested: the node's ancestors
+    /// re-expand on return, and the selection restores onto the line.
+    fn open_activity_line(&mut self, row: &AgentsViewRow, panel: SessionPanel) {
+        let node_parent = self
+            .rows
+            .iter()
+            .find(|node| Some(node.identity.as_str()) == row.parent_identity.as_deref())
+            .and_then(|node| node.parent_identity.clone());
+        let ancestors = ancestor_session_ids(&self.rows, node_parent.as_deref());
+        self.open_row(row, ancestors);
+        if let Some(opened) = self.opened.as_mut() {
+            opened.panel = Some(panel);
+        }
+    }
+
+    /// `app.agents.factory`: open the machines page through the selected
+    /// row's top-level session (a nested row's root agent); the page closes
+    /// back to the agents view like an activity line's panel.
+    pub(super) fn open_factory_for_selected(&mut self) {
+        if !self.factory_supported {
+            self.set_status("The machines page needs the factory lane: run /factory on in a session, then restart");
+            return;
+        }
+        let Some(row) = self.rows.get(self.selected).cloned() else {
+            return;
+        };
+        let agent = match row.kind {
+            RowKind::Agent => Some(row),
+            RowKind::SubagentSummary
+            | RowKind::Subagent
+            | RowKind::Shells
+            | RowKind::FactoryRuns => self.find_subagent_root_row(&row).cloned(),
+            RowKind::Code | RowKind::PersistentShell => None,
+        };
+        let Some(agent) = agent else {
+            self.set_status("Select a session to open the machines page through");
+            return;
+        };
+        self.open_row(&agent, Vec::new());
+        if let Some(opened) = self.opened.as_mut() {
+            opened.panel = Some(SessionPanel::FactoryRuns {
+                row: None,
+                node: None,
+            });
+        }
     }
 
     /// The top-level ancestor row of a nested row.
@@ -145,36 +207,11 @@ impl AgentsViewMode {
         status_message: Option<String>,
         selected_identity: Option<String>,
     ) {
-        let summary = &row.summary;
-        if let Some(active) = summary
-            .get("activeSessionId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        {
-            self.finish_open(
-                SessionSelection::Attach(active.to_string()),
-                row,
-                ancestors,
-                status_message,
-                selected_identity,
-            );
+        let Some(selection) = SessionSelection::open_summary(&row.summary) else {
+            self.set_status("Cannot open agent without an active runtime or saved session file");
             return;
-        }
-        if let Some(file) = summary
-            .get("sessionFile")
-            .and_then(Value::as_str)
-            .filter(|file| !file.is_empty())
-        {
-            self.finish_open(
-                SessionSelection::Resume(PathBuf::from(file)),
-                row,
-                ancestors,
-                status_message,
-                selected_identity,
-            );
-            return;
-        }
-        self.set_status("Cannot open agent without an active runtime or saved session file");
+        };
+        self.finish_open(selection, row, ancestors, status_message, selected_identity);
     }
 
     /// Record the open outcome: the selection plus the row metadata the flow and the session
@@ -207,6 +244,7 @@ impl AgentsViewMode {
                 .and_then(Value::as_str)
                 .filter(|cwd| !cwd.is_empty())
                 .map(str::to_string),
+            panel: None,
         });
         self.running = false;
     }
@@ -251,6 +289,7 @@ impl AgentsViewMode {
                 .and_then(Value::as_str)
                 .filter(|cwd| !cwd.is_empty())
                 .map(str::to_string),
+            panel: None,
         });
         self.running = false;
     }

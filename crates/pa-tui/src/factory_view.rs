@@ -1,27 +1,30 @@
-//! The `/factory` view: one panel per live factory run — the machine
-//! diagram with live highlighting, the run's state, the instances
-//! running and queued, the budget consumed, and the milestone tail — on
-//! the activity pages' picker keyset (arrows + Enter + Esc): the arrows
-//! move the run selection over the NEWEST-FIRST feed (a run created
-//! after an existing one renders above it, and the page opens with the
-//! newest run selected), Enter opens the selected run's in-page action
-//! rows (stop/resume — the heartbeats picker's drill-in shape), and Esc
-//! backs out of the open action rows or closes the page.
+//! The run view: ONE run — the SAME block diagram the machine view
+//! draws, with the live overlay painted over it. The run's header and
+//! stats ride the top; every state's box carries its status glyph and
+//! color (running accent, done muted, error red, pending dim), its agent
+//! occupancy (`… · 3 run · 2 queued`), and its spawned child sessions
+//! nested underneath; the last-fired edges light green. The machines
+//! list is the multi-run surface (the stacked feed retired).
+//!
+//! The arrows walk the run's header and EVERY state in declared order
+//! (a state without a child stays selectable — the node view inspects
+//! never-entered and python states too); Enter opens the state's NODE
+//! VIEW (the shared inspection surface: the instance list, the realized
+//! prompt, the inputs, the answer, the template files), `o`/→ open the
+//! state's latest child session through the standard session open, ←/Esc
+//! close the page. Navigation never acts on a run: the stop rides the
+//! agents view's two-press `app.agents.delete` grammar (a header stops
+//! its run, a state stops its running child), and `r` resumes a paused
+//! run.
 //!
 //! The view is pure presentation and selection: the session UI owns the
 //! refresh cadence (the run's collect cycle: a bounded watch on the
-//! selected run, then the graph list), executes the actions through the
-//! daemon's `factory_activity` lane, and repaints on the snapshot
-//! signatures' hysteresis (a per-transition repaint never spams: only a
-//! notice-worthy run-shape change flips the changed marker).
-//!
-//! The diagram is the honest in-terminal machine graph: every state as a
-//! status-glyphed row in the machine's declared order — the row's label
-//! carrying the stage's agent occupancy (`reviewing (3 run · 2 queued)`:
-//! how many agents run at the node, how many queue behind them) — its
-//! outgoing transitions as connector rows underneath (joins rendered
-//! once, back edges marked), active nodes bright, pending nodes dim, and
-//! the last-fired edges marked.
+//! selected run, then the graph list), executes the actions (run
+//! stop/resume on the daemon's `factory_activity` lane, the node view's
+//! `node` fetch, a child stop on `cancel_rlm_child`, the open through
+//! the session's roster), and repaints on the snapshot signatures'
+//! hysteresis (a per-transition repaint never spams: only a
+//! notice-worthy run-shape change flips the repaint signal).
 
 use serde_json::Value;
 
@@ -30,13 +33,25 @@ use crate::theme::{Theme, ThemeColor};
 use crate::width::truncate_line;
 use crate::{Line, Span};
 
+mod blocks;
 mod diagram;
+mod library;
+mod mermaid;
+pub(crate) mod node;
 #[cfg(test)]
 mod tests;
 
+pub use library::{
+    library_reply_lists_machines, overview_reply_lists_runs, parse_library_machines,
+    parse_library_warnings, parse_overview_runs, parse_overview_warnings, LibraryMachine,
+    LibraryRun, LibraryView, LibraryViewAction, MALFORMED_LIBRARY_REPLY_ERROR,
+    MALFORMED_OVERVIEW_REPLY_ERROR,
+};
+
+use blocks::{block_diagram, DiagramOverlay, OverlayChild, OverlayNode};
 use diagram::{
-    edge_marker, node_glyph, run_state_color, FactoryEdge, FactoryNodeState, FactoryState,
-    FactoryTransition, FactoryUsage,
+    node_glyph, run_state_color, FactoryEdge, FactoryNodeState, FactoryState, FactoryTransition,
+    FactoryUsage,
 };
 
 /// The refresh cadence's watch bound (ms): the kernel's own collect poll
@@ -132,26 +147,63 @@ impl FactoryRunSnapshot {
             Some("running" | "stopping" | "paused")
         ) || self.children_in_flight()
     }
+
+    /// Whether the run is paused (an escalate, budget, or max-* pause
+    /// waiting for resume): live, but not running. Every count splits the
+    /// live runs on this one predicate.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.state.as_deref() == Some("paused")
+    }
 }
 
-/// One run-level action the page offers on a live run (the heartbeats
-/// picker's action-row grammar): the stop that tears the run and its
-/// children down, and the pause complement's resume.
+/// The live runs split on [`FactoryRunSnapshot::is_paused`]: the agents
+/// view's factory line shows the running runs apart from the paused
+/// ones (the bar's machines item shows the running count alone).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FactoryRunCounts {
+    pub running: usize,
+    pub paused: usize,
+}
+
+impl FactoryRunCounts {
+    /// Count the live runs of one parsed reply.
+    #[must_use]
+    pub fn of(runs: &[FactoryRunSnapshot]) -> Self {
+        let mut counts = Self::default();
+        for run in runs.iter().filter(|run| run.is_live()) {
+            if run.is_paused() {
+                counts.paused += 1;
+            } else {
+                counts.running += 1;
+            }
+        }
+        counts
+    }
+}
+
+/// The activity dock's expanded items: the live runs, paused first,
+/// each `<name> <state>` — the count item beside them numbers the
+/// running runs only.
+#[must_use]
+pub fn dock_factory_items(runs: &[FactoryRunSnapshot]) -> Vec<String> {
+    let mut live: Vec<&FactoryRunSnapshot> = runs.iter().filter(|run| run.is_live()).collect();
+    live.sort_by_key(|run| !run.is_paused());
+    live.iter()
+        .map(|run| match &run.state {
+            Some(state) => format!("{} {state}", run.display_name()),
+            None => run.display_name(),
+        })
+        .collect()
+}
+
+/// One run-level action the page offers on a live run: the stop that
+/// tears the run and its children down, and the pause complement's
+/// resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactoryAction {
     Stop,
     Resume,
-}
-
-impl FactoryAction {
-    /// The action row's label.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Stop => "Stop the run",
-            Self::Resume => "Resume the run",
-        }
-    }
 }
 
 /// Parse the daemon `factory_activity` graph reply: `{"runs": [...]}` in
@@ -187,6 +239,65 @@ pub fn parse_factory_runs(data: &Value) -> Vec<FactoryRunSnapshot> {
 #[must_use]
 pub fn factory_reply_lists_runs(data: &Value) -> bool {
     data.get("runs").is_some_and(Value::is_array)
+}
+
+/// The live runs in a graph reply ([`FactoryRunSnapshot::is_live`]).
+#[must_use]
+pub fn live_run_count(data: &Value) -> usize {
+    parse_factory_runs(data)
+        .iter()
+        .filter(|run| run.is_live())
+        .count()
+}
+
+/// A session's stored factory specs: the host's `factorySpecs` count, carried by the unscoped
+/// graph reply and by an inactive session's catalog row (absent reads zero).
+#[must_use]
+pub fn stored_spec_count(data: &Value) -> usize {
+    data.get("factorySpecs")
+        .and_then(Value::as_u64)
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or_default()
+}
+
+/// A session's stored factory specs (durable) and its live runs, the paused ones apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FactoryCounts {
+    pub specs: usize,
+    pub runs: FactoryRunCounts,
+}
+
+impl FactoryCounts {
+    /// The counts of an unscoped graph reply.
+    #[must_use]
+    pub fn of(data: &Value) -> Self {
+        Self {
+            specs: stored_spec_count(data),
+            runs: FactoryRunCounts::of(&parse_factory_runs(data)),
+        }
+    }
+
+    /// `N machines · M running[ · K paused]`, or `None` while the session has neither specs nor
+    /// live runs: the agents view's per-session factory line shows exactly then. The bar's
+    /// machines item composes its own running count directly — never route the bar back
+    /// through this label; its specs and paused segments belong to the agents view alone.
+    #[must_use]
+    pub fn label(self) -> Option<String> {
+        let FactoryRunCounts { running, paused } = self.runs;
+        (self.specs > 0 || running + paused > 0).then(|| {
+            let noun = if self.specs == 1 {
+                "machine"
+            } else {
+                "machines"
+            };
+            let paused = if paused > 0 {
+                format!(" \u{b7} {paused} paused")
+            } else {
+                String::new()
+            };
+            format!("{} {noun} \u{b7} {running} running{paused}", self.specs)
+        })
+    }
 }
 
 /// The malformed-lane error line (one message for the mount and the
@@ -233,7 +344,7 @@ fn get_either<'a>(value: &'a Value, snake: &str, camel: &str) -> Option<&'a Valu
 /// scrubs its control bytes ([`scrubbed_string`]) — daemon-provided
 /// text never drives the terminal — and the run id stays raw (the
 /// stop/resume/watch identity must round-trip the kernel's registry).
-fn parse_run(run: &Value) -> Option<FactoryRunSnapshot> {
+pub(crate) fn parse_run(run: &Value) -> Option<FactoryRunSnapshot> {
     let run_id = opt_string(get_either(run, "run_id", "runId")).unwrap_or_default();
     let spec_id = scrubbed_string(get_either(run, "spec_id", "specId")).unwrap_or_default();
     if run_id.is_empty() && spec_id.is_empty() {
@@ -302,9 +413,27 @@ fn parse_run(run: &Value) -> Option<FactoryRunSnapshot> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactoryViewAction {
     None,
-    /// Stop the selected run.
+    /// Open the selected state's latest child session.
+    Open {
+        child_id: String,
+    },
+    /// Open the selected state's node view (the shared inspection
+    /// surface: the realized prompt, the inputs, the answer, the child
+    /// session lines).
+    OpenNode {
+        run_id: String,
+        state_id: String,
+        selector: Option<(u64, u64)>,
+    },
+    /// Stop the selected run (a confirmed stop on its header).
     Stop {
         run_id: String,
+    },
+    /// Stop the selected state's running child (a confirmed stop on its
+    /// state row); `label` names the row (`<run>/<state>`).
+    StopChild {
+        child_id: String,
+        label: String,
     },
     /// Resume the selected (paused) run.
     Resume {
@@ -313,74 +442,78 @@ pub enum FactoryViewAction {
     Close,
 }
 
-/// The page's mode: the run feed, or the selected run's open action rows
-/// (the heartbeats picker's list/detail drill-in shape, one level — the
-/// feed stays mounted behind the action rows; there is no separate detail
-/// page to paint).
+/// One selectable row, by identity: a run's header (`state_id` `None`)
+/// or one of its states with a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Mode {
-    /// The run feed: the arrows walk the run selection.
-    Feed,
-    /// The open run's action rows: the arrows walk the offered actions.
-    /// The tracked action rides by IDENTITY, not index — a fold may
-    /// change the run's state (and with it the offered set) while the
-    /// rows are open, and a tracked index would silently rename the
-    /// selection to a different action (the feed's same-run lesson, one
-    /// level up).
-    Actions {
-        run_id: String,
-        action: FactoryAction,
-    },
+pub struct FactoryRow {
+    pub run_id: String,
+    pub state_id: Option<String>,
 }
 
-/// The `/factory` view's state: the parsed run panels, the selection, the
-/// open action rows, and the hysteresis bookkeeping.
+impl FactoryRow {
+    /// A run's header row (the machines page's run rows open the run page
+    /// on it).
+    #[must_use]
+    pub fn header(run_id: &str) -> Self {
+        Self {
+            run_id: run_id.to_string(),
+            state_id: None,
+        }
+    }
+}
+
+/// The `/factory` view's state: the parsed run panels, the selected row,
+/// the armed stop, and the hysteresis bookkeeping.
 #[derive(Debug)]
 pub struct FactoryView {
     runs: Vec<FactoryRunSnapshot>,
-    /// Per-run recent-change markers: set by [`Self::apply_runs`] when the
-    /// signature changed, decayed on the next cycle (no per-transition
-    /// repaint spam — one marker per notice-worthy change).
-    recent_change: Vec<bool>,
-    selected: usize,
-    mode: Mode,
+    selected: Option<FactoryRow>,
+    /// The row a first stop press armed, with the stop it armed: the next
+    /// stop press on the same row confirms exactly that stop (a child a
+    /// retry replaced in between is a different stop), any other key
+    /// disarms.
+    armed: Option<(FactoryRow, FactoryViewAction)>,
     error: Option<String>,
     viewport_rows: usize,
+    /// The open node view (the shared inspection surface): mounted by
+    /// Enter on a state row, closed by Esc back to the diagram.
+    pub node: Option<node::NodeView>,
 }
 
 impl FactoryView {
     /// Build the view from the first snapshot batch. The batch arrives
     /// newest-first ([`parse_factory_runs`]'s reading order), so the
-    /// default selection — index 0 — is the newest run: the page opens on
-    /// the feed's live head.
+    /// default selection — the first row — is the newest run's header.
     #[must_use]
     pub fn new(runs: Vec<FactoryRunSnapshot>, viewport_rows: usize) -> Self {
-        let recent_change = vec![false; runs.len()];
-        Self {
+        let mut view = Self {
             runs,
-            recent_change,
-            selected: 0,
-            mode: Mode::Feed,
+            selected: None,
+            armed: None,
             error: None,
             viewport_rows,
-        }
+            node: None,
+        };
+        view.selected = view.rows().into_iter().next();
+        view
     }
 
-    /// The actions the page offers on one run (the heartbeats picker's
-    /// `availableActions` grammar): the pause complement first — resume
-    /// on a paused run — then stop, exactly while the run is live (a
-    /// `done` run with residents still in flight keeps its stop; a
-    /// fully terminal run offers nothing). The offered set is derived
-    /// from the run's CURRENT snapshot everywhere — the render, the
-    /// arrow walk, the Enter confirmation — so a fold's state change
-    /// can never leave a stale action offered.
+    pub fn set_viewport_rows(&mut self, rows: usize) {
+        self.viewport_rows = rows;
+    }
+
+    /// The run-level actions the page offers on one run: resume on a
+    /// paused run, then stop exactly while the run is live (a `done` run
+    /// with residents still in flight keeps its stop; a fully terminal
+    /// run offers nothing). Always read from the run's CURRENT snapshot,
+    /// so a fold's state change never leaves a stale action offered.
     #[must_use]
     pub fn available_actions(run: &FactoryRunSnapshot) -> Vec<FactoryAction> {
         let mut actions = Vec::with_capacity(2);
         if run.run_id.is_empty() {
             return actions;
         }
-        if run.state.as_deref() == Some("paused") {
+        if run.is_paused() {
             actions.push(FactoryAction::Resume);
         }
         if run.is_live() {
@@ -405,75 +538,108 @@ impl FactoryView {
         view
     }
 
+    /// The selectable rows in display order, flattened across panels:
+    /// each run's header, then its states whose node has a session
+    /// ([`FactoryNodeState::latest_child`]).
+    /// The focused run: the selected row's run, else the first (the run
+    /// view is the single-run detail; the machines list is the multi-run
+    /// surface).
+    pub(crate) fn focused_run(&self) -> Option<&FactoryRunSnapshot> {
+        let run_id = self
+            .selected
+            .as_ref()
+            .map(|row| row.run_id.as_str())
+            .or_else(|| self.runs.first().map(|run| run.run_id.as_str()));
+        let id = run_id?;
+        self.runs.iter().find(|run| run.run_id == id)
+    }
+
+    fn rows(&self) -> Vec<FactoryRow> {
+        self.focused_run().map(Self::run_rows).unwrap_or_default()
+    }
+
+    /// One run's walk rows: its header, then every state in declared
+    /// order — the node view inspects never-entered and python states
+    /// too, so a state without a child is still selectable.
+    fn run_rows(run: &FactoryRunSnapshot) -> Vec<FactoryRow> {
+        let mut rows = vec![FactoryRow::header(&run.run_id)];
+        rows.extend(run.states.iter().map(|state| FactoryRow {
+            run_id: run.run_id.clone(),
+            state_id: Some(state.id.clone()),
+        }));
+        rows
+    }
+
     /// Apply one refreshed snapshot batch: keep the selection on the same
-    /// run, and light the changed marker exactly on the runs whose
-    /// signature changed this cycle (the marker decays when the run goes
-    /// quiet — the repaint hysteresis, no per-transition spam). Returns
-    /// whether any run changed.
+    /// row, and return whether any run's signature changed this cycle
+    /// (the repaint hysteresis, no per-transition spam — the run page's
+    /// changed marker retired with the stacked feed; the machines list's
+    /// live rows are the signal).
     pub fn apply_runs(&mut self, runs: Vec<FactoryRunSnapshot>) -> bool {
         let mut changed = false;
-        let mut recent_change = Vec::with_capacity(runs.len());
         for run in &runs {
             let is_new = self
                 .runs
                 .iter()
                 .find(|old| old.run_id == run.run_id)
                 .is_some_and(|old| old.signature() != run.signature());
-            recent_change.push(is_new);
             if is_new {
                 changed = true;
             }
         }
-        // Keep the selection on the same run id, never the same index:
-        // the list reads newest-first, so a newer run folding in moves
-        // the selected run down without stealing the selection. A run
-        // that left the batch (the wire cap's oldest-end trim, a
-        // cleared registry) returns the selection to the feed's head —
-        // the newest run — because the same slot names a different run
-        // in the reversed order.
-        let selected_id = self.runs.get(self.selected).map(|run| run.run_id.clone());
         self.runs = runs;
-        self.recent_change = recent_change;
-        self.selected = match selected_id {
-            Some(selected_id) => self
-                .runs
-                .iter()
-                .position(|run| run.run_id == selected_id)
-                .unwrap_or(0),
-            None => 0,
-        };
-        // The open action rows ride the same fold discipline as the
-        // feed's selection: a run that left the batch closes the rows,
-        // and a state change under them re-reads the offered set — a
-        // paused run that stopped mid-menu no longer offers resume,
-        // and the tracked action clamps to what the run still offers
-        // (never a stale target: the rows confirm against the folded
-        // snapshot, not the one they opened on).
-        if let Mode::Actions { run_id, action } = self.mode.clone() {
-            let offered = self
-                .runs
-                .iter()
-                .find(|run| run.run_id == run_id)
-                .map(Self::available_actions)
-                .unwrap_or_default();
-            match offered.first().copied() {
-                None => self.mode = Mode::Feed,
-                Some(first) if !offered.contains(&action) => {
-                    self.mode = Mode::Actions {
-                        run_id,
-                        action: first,
-                    };
-                }
-                Some(_) => {}
+        // The selection rides the row's identity, never its index (the
+        // feed reads newest-first, so a newer run folding in shifts every
+        // index): a vanished state falls back to its run's header, a
+        // vanished run to the first row. The candidate rows come from
+        // the SELECTION's own run (the walk's focused run can be another
+        // run entirely), falling back to the feed's head.
+        let previous = self.selected.take();
+        let candidates = previous
+            .as_ref()
+            .map(|row| row.run_id.as_str())
+            .and_then(|run_id| self.runs.iter().find(|run| run.run_id == run_id))
+            .or_else(|| self.runs.first())
+            .map(Self::run_rows)
+            .unwrap_or_default();
+        self.selected = match previous {
+            Some(row) if candidates.contains(&row) => Some(row),
+            Some(row) if candidates.contains(&FactoryRow::header(&row.run_id)) => {
+                Some(FactoryRow::header(&row.run_id))
             }
+            _ => candidates.into_iter().next(),
+        };
+        // An armed stop the row no longer offers (the run left the batch
+        // or stopped offering stop, the child settled or a retry replaced
+        // it) disarms.
+        if self
+            .armed
+            .as_ref()
+            .is_some_and(|(row, stop)| self.stop_action(row).as_ref() != Some(stop))
+        {
+            self.armed = None;
         }
         changed
     }
 
-    /// The selected run's snapshot, when any run is live.
+    /// The run that owns the selected row (the watch target and the run
+    /// actions' target).
     #[must_use]
     pub fn selected_run(&self) -> Option<&FactoryRunSnapshot> {
-        self.runs.get(self.selected)
+        let selected = self.selected.as_ref()?;
+        self.runs.iter().find(|run| run.run_id == selected.run_id)
+    }
+
+    #[must_use]
+    pub fn selected_row(&self) -> Option<&FactoryRow> {
+        self.selected.as_ref()
+    }
+
+    /// Select `row` by identity. A row the batch does not list yet stays
+    /// selected until the refresh that lists it lands ([`Self::apply_runs`]
+    /// keeps a listed selection).
+    pub fn select(&mut self, row: FactoryRow) {
+        self.selected = Some(row);
     }
 
     /// Record one fetch/error line from the session UI's refresh. The
@@ -484,124 +650,198 @@ impl FactoryView {
         self.error = error.map(|text| crate::menu_panel::scrub_controls(&text));
     }
 
-    /// One key press on the activity pages' picker keyset (arrows +
-    /// Enter + Esc — the heartbeats/bash pages' family): the arrows
-    /// move the selection (the feed's run, or the open action rows'
-    /// action), Enter opens the selected run's action rows or runs the
-    /// selected action, and Esc/ctrl+c back out of the open action rows
-    /// or close the page. Every binding reads the keybinding manager
-    /// (`tui.select.up`/`down`/`confirm`/`cancel`), so a user's remap
-    /// reaches this page exactly like its siblings.
+    /// One key press. Navigation never acts on a run: the arrows (the
+    /// `tui.select.up`/`down` bindings) walk the rows. Enter inspects the
+    /// selected state; →/o open its session (inert on a header). ←/Esc/ctrl+c
+    /// close the page. The stop rides the agents view's two-press grammar on
+    /// `app.agents.delete`: the first press arms the selected row, a
+    /// second press on it stops (the run on a header, the child on a
+    /// state), and any other key only disarms. `r` resumes a paused run.
     #[must_use]
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> FactoryViewAction {
-        if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
-            // Esc backs out of the open action rows before it closes
-            // the page — the drill-in's back.
-            if self.mode != Mode::Feed {
-                self.mode = Mode::Feed;
+        // The open node view owns the keys first: the instance walk and
+        // the scroll ride it; `o` jumps into the selected instance's
+        // child session; Esc steps back to the diagram.
+        if let Some(node) = self.node.as_mut() {
+            // Esc steps back through the node view's own ladder: the
+            // files document closes first, then the view itself (back
+            // to the diagram); ctrl+c leaves the node view outright.
+            if key == "ctrl+c" {
+                self.node = None;
                 return FactoryViewAction::None;
             }
+            if kb.matches(key, "tui.select.cancel") {
+                if !node.step_back() {
+                    self.node = None;
+                }
+                return FactoryViewAction::None;
+            }
+            let viewport_rows = self
+                .viewport_rows
+                .saturating_sub(usize::from(self.error.is_some()));
+            let previous_selector = node.selected_selector();
+            if node.handle_key(key, kb, viewport_rows) {
+                let selected = node.selected_selector();
+                let fetched = node.document_selector();
+                if selected.is_some() && selected != previous_selector && selected != fetched {
+                    return FactoryViewAction::OpenNode {
+                        run_id: node.run_id.clone(),
+                        state_id: node.state_id.clone(),
+                        selector: selected,
+                    };
+                }
+                return FactoryViewAction::None;
+            }
+            if key == "left" {
+                if !node.step_back() {
+                    self.node = None;
+                }
+                return FactoryViewAction::None;
+            }
+            if key == "o" || key == "right" {
+                return node
+                    .selected_child()
+                    .map_or(FactoryViewAction::None, |child_id| {
+                        FactoryViewAction::Open {
+                            child_id: child_id.to_string(),
+                        }
+                    });
+            }
+            return FactoryViewAction::None;
+        }
+        let armed = self.armed.take();
+        if kb.matches(key, "app.agents.delete") {
+            let Some(row) = self.selected.clone() else {
+                return FactoryViewAction::None;
+            };
+            let Some(stop) = self.stop_action(&row) else {
+                return FactoryViewAction::None;
+            };
+            if armed
+                .as_ref()
+                .is_some_and(|(armed_row, armed_stop)| *armed_row == row && *armed_stop == stop)
+            {
+                return stop;
+            }
+            self.armed = Some((row, stop));
+            return FactoryViewAction::None;
+        }
+        if armed.is_some() {
+            return FactoryViewAction::None;
+        }
+        if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
             return FactoryViewAction::Close;
         }
-        if kb.matches(key, "tui.select.up") || kb.matches(key, "tui.select.down") {
-            let delta: isize = if kb.matches(key, "tui.select.up") {
-                -1
-            } else {
-                1
-            };
-            self.move_selection(delta);
+        if kb.matches(key, "tui.select.up") {
+            self.move_selection(-1);
+            return FactoryViewAction::None;
+        }
+        if kb.matches(key, "tui.select.down") {
+            self.move_selection(1);
             return FactoryViewAction::None;
         }
         if kb.matches(key, "tui.select.confirm") {
-            return self.confirm_selection();
+            return self.open_node_selected();
         }
-        // The horizontal arrows mirror back/confirm — as fallbacks only,
-        // after the configured bindings, so a rebound Left/Right keeps
-        // its configured action.
-        if key == "left" {
-            if self.mode != Mode::Feed {
-                self.mode = Mode::Feed;
-                return FactoryViewAction::None;
-            }
-            return FactoryViewAction::Close;
+        // The horizontal arrows are fallbacks after the configured
+        // bindings, so a rebound Left/Right keeps its configured action.
+        match key {
+            "left" => FactoryViewAction::Close,
+            "right" | "o" => self.open_selected(),
+            "r" => match self.selected_run() {
+                Some(run) if Self::available_actions(run).contains(&FactoryAction::Resume) => {
+                    FactoryViewAction::Resume {
+                        run_id: run.run_id.clone(),
+                    }
+                }
+                _ => FactoryViewAction::None,
+            },
+            _ => FactoryViewAction::None,
         }
-        if key == "right" {
-            return self.confirm_selection();
-        }
-        FactoryViewAction::None
     }
 
-    /// One arrow step: the feed walks the run selection (newest-first —
-    /// down the feed reads OLDER), the open action rows walk their
-    /// offered set. A run that left the batch under open rows closes
-    /// them (the fold's own hand-back, reached from the key path too).
+    /// One arrow step over the flattened rows; both ends clamp.
     fn move_selection(&mut self, delta: isize) {
-        match self.mode.clone() {
-            Mode::Feed => {
-                if self.runs.is_empty() {
-                    return;
-                }
-                let next = (self.selected as isize + delta).clamp(0, self.runs.len() as isize - 1)
-                    as usize;
-                self.selected = next;
-            }
-            Mode::Actions { run_id, action } => {
-                let Some(run) = self.runs.iter().find(|run| run.run_id == run_id) else {
-                    self.mode = Mode::Feed;
-                    return;
-                };
-                let actions = Self::available_actions(run);
-                let Some(current) = actions.iter().position(|candidate| *candidate == action)
-                else {
-                    return;
-                };
-                let next = (current as isize + delta).clamp(0, actions.len() as isize - 1) as usize;
-                self.mode = Mode::Actions {
-                    run_id,
-                    action: actions[next],
-                };
-            }
+        let rows = self.rows();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|selected| rows.iter().position(|row| row == selected))
+            .unwrap_or(0);
+        let next = (current as isize + delta).clamp(0, rows.len() as isize - 1) as usize;
+        self.selected = Some(rows[next].clone());
+    }
+
+    /// Enter on a state row: open the node view (the shared inspection
+    /// surface — realized prompt, inputs, answer, the child session); a
+    /// header opens nothing.
+    fn open_node_selected(&self) -> FactoryViewAction {
+        let Some(row) = self.selected.as_ref() else {
+            return FactoryViewAction::None;
+        };
+        let Some(state_id) = row.state_id.clone() else {
+            return FactoryViewAction::None;
+        };
+        FactoryViewAction::OpenNode {
+            run_id: row.run_id.clone(),
+            state_id,
+            selector: None,
         }
     }
 
-    /// Enter: the feed opens the selected run's action rows (when the
-    /// run offers any — a terminal run answers nothing), the open rows
-    /// run the selected action and return to the feed. The
-    /// confirmation re-resolves the run and its offered set against
-    /// the CURRENT batch — a fold may have changed the run's state, or
-    /// dropped the run, while the rows were open — so the action lands
-    /// on the folded truth, never a stale target.
-    fn confirm_selection(&mut self) -> FactoryViewAction {
-        match self.mode.clone() {
-            Mode::Feed => {
-                if let Some(run) = self.selected_run() {
-                    if let Some(action) = Self::available_actions(run).first().copied() {
-                        self.mode = Mode::Actions {
-                            run_id: run.run_id.clone(),
-                            action,
-                        };
-                    }
+    /// The selected state's latest child, as the open action; a header
+    /// opens nothing.
+    fn open_selected(&self) -> FactoryViewAction {
+        self.selected
+            .as_ref()
+            .and_then(|row| self.row_child(row))
+            .map_or(FactoryViewAction::None, |(child_id, _)| {
+                FactoryViewAction::Open {
+                    child_id: child_id.to_string(),
                 }
-                FactoryViewAction::None
-            }
-            Mode::Actions { run_id, action } => {
-                let offered = self
-                    .runs
-                    .iter()
-                    .find(|run| run.run_id == run_id)
-                    .map(Self::available_actions)
-                    .unwrap_or_default();
-                self.mode = Mode::Feed;
-                if offered.contains(&action) {
-                    match action {
-                        FactoryAction::Stop => FactoryViewAction::Stop { run_id },
-                        FactoryAction::Resume => FactoryViewAction::Resume { run_id },
-                    }
-                } else {
-                    FactoryViewAction::None
-                }
-            }
+            })
+    }
+
+    /// A state row's latest child and its instance row.
+    fn row_child(&self, row: &FactoryRow) -> Option<(&str, &diagram::FactoryInstance)> {
+        let run = self.runs.iter().find(|run| run.run_id == row.run_id)?;
+        run.nodes.get(row.state_id.as_ref()?)?.latest_child()
+    }
+
+    /// The row's display label: the run's name, `<run>/<state>` for a
+    /// state.
+    fn row_label(&self, row: &FactoryRow) -> String {
+        let run = self
+            .runs
+            .iter()
+            .find(|run| run.run_id == row.run_id)
+            .map_or_else(|| row.run_id.clone(), FactoryRunSnapshot::display_name);
+        match &row.state_id {
+            Some(state_id) => format!("{run}/{state_id}"),
+            None => run,
         }
+    }
+
+    /// What a confirmed stop on the row does, when the row can be stopped
+    /// now: a header stops its run while the run offers stop; a state
+    /// stops its latest child while that child runs.
+    fn stop_action(&self, row: &FactoryRow) -> Option<FactoryViewAction> {
+        if row.state_id.is_some() {
+            let (child_id, instance) = self.row_child(row)?;
+            return (instance.status == "running").then(|| FactoryViewAction::StopChild {
+                child_id: child_id.to_string(),
+                label: self.row_label(row),
+            });
+        }
+        let run = self.runs.iter().find(|run| run.run_id == row.run_id)?;
+        Self::available_actions(run)
+            .contains(&FactoryAction::Stop)
+            .then(|| FactoryViewAction::Stop {
+                run_id: run.run_id.clone(),
+            })
     }
 
     /// Render the view: one panel per live run (the machine diagram with
@@ -609,10 +849,35 @@ impl FactoryView {
     /// trailing key hint.
     #[must_use]
     pub fn render(&self, theme: &Theme, width: usize, kb: &KeybindingsManager) -> Vec<Line> {
-        // The panel area: one panel per run, each panel's row range
-        // recorded for the budget window below.
+        // The open node view IS the page (the diagram stays mounted
+        // under it; Esc returns).
+        if let Some(node) = &self.node {
+            let viewport_rows = self
+                .viewport_rows
+                .saturating_sub(usize::from(self.error.is_some()));
+            let mut rows = node.render(theme, width, kb, viewport_rows);
+            if let Some(error) = &self.error {
+                rows.insert(
+                    rows.len().saturating_sub(2),
+                    truncate_line(
+                        &vec![
+                            Span::raw("  "),
+                            theme.fg_span(ThemeColor::Error, format!("Error: {error}")),
+                        ],
+                        width,
+                        "",
+                    ),
+                );
+            }
+            if rows.len() > self.viewport_rows {
+                rows.drain(..rows.len() - self.viewport_rows);
+            }
+            return rows;
+        }
+        // The panel area: one panel per run; the selected row's line (and
+        // its panel's start) is recorded for the budget window below.
         let mut panels: Vec<Line> = Vec::new();
-        let mut panel_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut focus: Option<(usize, usize)> = None;
         if self.runs.is_empty() {
             panels.push(vec![Span::raw("")]);
             panels.push(vec![
@@ -627,20 +892,29 @@ impl FactoryView {
                 ),
             ]);
         }
-        for (index, run) in self.runs.iter().enumerate() {
-            if index > 0 {
-                panels.push(vec![Span::raw("")]);
-            }
+        // The run view renders ONE run (the focused run): the machines
+        // list is the multi-run surface; this page is the single-run
+        // detail the merge promises (the stacked feed retired).
+        if let Some(run) = self.focused_run() {
             let panel_start = panels.len();
-            self.render_panel(theme, width, run, index, &mut panels);
-            panel_ranges.push((panel_start, panels.len()));
+            if let Some(line) = self.render_panel(theme, width, run, &mut panels) {
+                focus = Some((panel_start, line));
+            }
+        } else if let Some(row) = self.selected.as_ref().filter(|_| !self.runs.is_empty()) {
+            // The selected run is not in the cached batch yet: the refresh
+            // the open fired lists it.
+            panels.push(vec![Span::raw("")]);
+            panels.push(vec![
+                Span::raw("  "),
+                theme.fg_span(
+                    ThemeColor::Muted,
+                    format!("Loading run {}…", self.row_label(row)),
+                ),
+            ]);
         }
-        // The chrome area: the open action rows, the error line from the
-        // last failed refresh, and the trailing key hint. The chrome
-        // always renders — the hint is the view's only key legend, and
-        // the action rows are the page's only action surface.
-        let action_rows = self.action_block(theme);
-        let mut chrome_rows = 2 + action_rows.len();
+        // The chrome area: the error line from the last failed refresh
+        // and the trailing key hint (the view's only key legend).
+        let mut chrome_rows = 2;
         if self.error.is_some() {
             chrome_rows += 2;
         }
@@ -648,35 +922,34 @@ impl FactoryView {
         // renders more rows than the viewport asked for. A tall view
         // windows over the panel area: the leading window keeps the top
         // of the feed (the newest panels — the oldest panels drop
-        // first), and when the focused run's panel falls below it the
-        // window slides to it (the focused run is the actionable one —
-        // the feed's selection, or the run whose action rows are
-        // open — so a stop/resume target never hides behind the
-        // budget); the chrome stays pinned at the end either way.
-        let focus = match &self.mode {
-            Mode::Actions { run_id, .. } => self
-                .runs
-                .iter()
-                .position(|run| &run.run_id == run_id)
-                .unwrap_or(self.selected),
-            Mode::Feed => self.selected,
-        };
+        // first), and when the selected row falls below it the window
+        // slides: to the row's panel header when the row fits under it,
+        // else just far enough to show the row (an open or stop target
+        // never hides behind the budget); the chrome stays pinned at the
+        // end.
         let budget = self.viewport_rows.max(1);
         let panel_budget = budget.saturating_sub(chrome_rows);
         if panels.len() > panel_budget {
-            let mut start = 0;
-            if let Some((focus_start, _)) = panel_ranges.get(focus) {
-                if *focus_start >= panel_budget {
-                    start = *focus_start;
+            // The selected state slides into sight as its WHOLE box (the
+            // block diagram's four-row box, not just its top border).
+            let start = match focus {
+                Some((panel_start, line)) if line >= panel_budget => {
+                    let bottom = line + blocks::BOX_ROWS - 1;
+                    if bottom - panel_start < panel_budget {
+                        panel_start
+                    } else {
+                        bottom + 1 - panel_budget
+                    }
                 }
-            }
-            if start > 0 {
-                panels.drain(..start);
-            }
+                _ => 0,
+            };
+            panels.drain(..start);
             panels.truncate(panel_budget);
         }
         let mut rows = panels;
-        rows.extend(action_rows);
+        while rows.len() < panel_budget {
+            rows.push(vec![]);
+        }
         if let Some(error) = &self.error {
             rows.push(vec![Span::raw("")]);
             rows.push(vec![
@@ -685,11 +958,8 @@ impl FactoryView {
             ]);
         }
         rows.push(vec![Span::raw("")]);
-        let hint = match self.mode {
-            Mode::Feed => Self::feed_hint(kb),
-            Mode::Actions { .. } => Self::actions_hint(kb),
-        };
-        rows.push(vec![Span::raw("  "), theme.fg_span(ThemeColor::Dim, hint)]);
+        let (hint, hint_color) = self.hint(kb);
+        rows.push(vec![Span::raw("  "), theme.fg_span(hint_color, hint)]);
         // A degenerate budget (a sub-chrome viewport on a short terminal)
         // tail-clips: the hint is the chrome's last row and always survives.
         if rows.len() > budget {
@@ -700,98 +970,75 @@ impl FactoryView {
             .collect()
     }
 
-    /// The feed's bottom hint line (the heartbeats/bash pages' grammar):
-    /// the arrows move, Enter opens the selected run's action rows, Esc
-    /// closes.
-    fn feed_hint(kb: &KeybindingsManager) -> String {
+    /// The bottom hint line: the confirm prompt while a stop is armed,
+    /// else the keys, with stop/resume only when the selected row offers
+    /// them.
+    fn hint(&self, kb: &KeybindingsManager) -> (String, ThemeColor) {
         let key = |binding: &str, fallback: &str| {
             kb.first_key(binding)
                 .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
         };
-        format!(
-            "{}/{} move \u{b7} {} actions \u{b7} {} close",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}"),
-            key("tui.select.confirm", "Enter"),
-            key("tui.select.cancel", "Esc"),
-        )
-    }
-
-    /// The open action rows' hint line: the arrows walk the actions,
-    /// Enter runs the tracked one, Esc backs out to the feed.
-    fn actions_hint(kb: &KeybindingsManager) -> String {
-        let key = |binding: &str, fallback: &str| {
-            kb.first_key(binding)
-                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-        };
-        format!(
-            "{}/{} action \u{b7} {} run \u{b7} {} back",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}"),
-            key("tui.select.confirm", "Enter"),
-            key("tui.select.cancel", "Esc"),
-        )
-    }
-
-    /// The open action rows (the heartbeats picker's drill-in, one
-    /// level): a blank, a header naming the run, one row per offered
-    /// action with the tracked one marked. The block rides the
-    /// trailing chrome — the panel window's budget keeps it and the
-    /// hint painted together.
-    fn action_block(&self, theme: &Theme) -> Vec<Line> {
-        let Mode::Actions { run_id, action } = &self.mode else {
-            return Vec::new();
-        };
-        let Some(run) = self.runs.iter().find(|run| &run.run_id == run_id) else {
-            return Vec::new();
-        };
-        let mut rows = vec![vec![Span::raw("")]];
-        let mut header: Line = vec![Span::raw("  ")];
-        header.push(theme.fg_span(ThemeColor::ToolTitle, "actions: "));
-        header.push(theme.fg_span(ThemeColor::Text, run.display_name()));
-        rows.push(header);
-        for offered in Self::available_actions(run) {
-            let tracked = offered == *action;
-            let mut row: Line = vec![Span::raw("  ")];
-            row.push(Span::raw(if tracked { "▸ " } else { "  " }));
-            row.push(theme.fg_span(
-                if tracked {
-                    ThemeColor::Text
-                } else {
-                    ThemeColor::Muted
-                },
-                offered.label().to_string(),
-            ));
-            rows.push(row);
+        let stop_key = key("app.agents.delete", "ctrl+x");
+        if let Some((armed, _)) = &self.armed {
+            return (
+                format!(
+                    "stop {}? {stop_key} again to confirm, any other key cancels",
+                    self.row_label(armed)
+                ),
+                ThemeColor::Warning,
+            );
         }
-        rows
+        let mut parts = vec![
+            format!(
+                "{}/{} node",
+                key("tui.select.up", "\u{2191}"),
+                key("tui.select.down", "\u{2193}"),
+            ),
+            format!("{} node view", key("tui.select.confirm", "Enter")),
+            "o/\u{2192} open session".to_string(),
+            "\u{2190} back".to_string(),
+        ];
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| self.stop_action(selected).is_some())
+        {
+            parts.push(format!("{stop_key} stop"));
+        }
+        if self
+            .selected_run()
+            .is_some_and(|run| Self::available_actions(run).contains(&FactoryAction::Resume))
+        {
+            parts.push("r resume".to_string());
+        }
+        (parts.join(" \u{b7} "), ThemeColor::Dim)
     }
 
-    /// One run panel: the header (name, state, changed marker), the stats
-    /// line (budget consumed, parallel, instances), the machine diagram,
-    /// and the milestone tail.
+    /// One run's page: the header (name, state), the stats line (budget
+    /// consumed, parallel, instances), the overlaid machine diagram, and
+    /// the milestone tail. Returns the selected row's line in `rows`.
     fn render_panel(
         &self,
         theme: &Theme,
         width: usize,
         run: &FactoryRunSnapshot,
-        index: usize,
         rows: &mut Vec<Line>,
-    ) {
-        let selected = index == self.selected;
-        let changed = self.recent_change.get(index).copied().unwrap_or(false);
+    ) -> Option<usize> {
+        let selected = self
+            .selected
+            .as_ref()
+            .filter(|row| row.run_id == run.run_id);
+        let header_selected = selected.is_some_and(|row| row.state_id.is_none());
+        let selected_state = selected.and_then(|row| row.state_id.as_deref());
         // The header: the selection marker, the run's name, its state.
-        let mut header: Line = vec![Span::raw(if selected { "▸ " } else { "  " })];
-        header.push(theme.fg_span(ThemeColor::ToolTitle, "factory: "));
+        let mut header: Line = vec![Span::raw(if header_selected { "▸ " } else { "  " })];
+        header.push(theme.fg_span(ThemeColor::ToolTitle, "run: "));
         header.push(theme.fg_span(ThemeColor::Text, run.display_name()));
         let state_text = match run.state.as_deref() {
             Some(state) => format!(" — {state}"),
             None => " — not running".to_string(),
         };
         header.push(theme.fg_span(run_state_color(run.state.as_deref()), state_text));
-        if changed {
-            header.push(theme.fg_span(ThemeColor::Accent, "  ● changed"));
-        }
         // The stats tail: elapsed, budget, parallel, instances.
         let running = run
             .usage
@@ -802,10 +1049,11 @@ impl FactoryView {
             Span::raw("  "),
             theme.fg_span(ThemeColor::Muted, Self::stats_line(run, running)),
         ];
+        let header_line = rows.len();
         rows.push(header);
         rows.push(truncate_line(&stats, width, ""));
         rows.push(vec![Span::raw("")]);
-        Self::render_diagram(theme, run, rows);
+        let state_line = Self::render_diagram(theme, run, selected_state, rows);
         if !run.milestones.is_empty() {
             let tail = run
                 .milestones
@@ -821,6 +1069,11 @@ impl FactoryView {
                 theme.fg_span(ThemeColor::MdQuote, "milestones: "),
                 theme.fg_span(ThemeColor::Muted, tail),
             ]);
+        }
+        if header_selected {
+            Some(header_line)
+        } else {
+            state_line
         }
     }
 
@@ -850,101 +1103,107 @@ impl FactoryView {
     }
 
     /// The machine diagram: every state in the machine's declared order as
-    /// a status-glyphed row, its outgoing transitions as connector rows
-    /// (joins once, back edges marked, the last-fired edges marked and
-    /// colored).
-    fn render_diagram(theme: &Theme, run: &FactoryRunSnapshot, rows: &mut Vec<Line>) {
-        let order: Vec<&str> = run.states.iter().map(|state| state.id.as_str()).collect();
-        let position = |id: &str| order.iter().position(|candidate| *candidate == id);
-        for state in &run.states {
-            let node = run.nodes.get(&state.id);
-            // The row paints by the NODE's live activity, not the aggregate
-            // status: a multi-entry state whose latest entry settled while
-            // an earlier one still runs stays bright (is_active covers
-            // every entry's status, not just the newest).
-            let (glyph, color) = match node {
-                Some(node) if node.is_active() => ("●", ThemeColor::Accent),
-                Some(node) => node_glyph(&node.status),
-                None => ("○", ThemeColor::Dim),
-            };
-            let mut row: Line = vec![
-                Span::raw("   "),
-                theme.fg_span(color, glyph.to_string()),
-                Span::raw(" "),
-                // The whole row paints in the node's status color: active
-                // nodes bright (accent), pending dim, done muted, errors
-                // red — the diagram's live highlighting.
-                theme.fg_span(color, state.id.clone()),
-            ];
-            // The stage's agent occupancy rides the label — `reviewing
-            // (3 run · 2 queued)` — so the diagram reads as a page of
-            // machines with per-stage headcounts; a stage at rest
-            // carries no fragment. The counts come from the kernel's
-            // per-state report (the instance rows are the older-kernel
-            // fallback), and the row's status color is unchanged.
-            if let Some(node) = node {
-                let occupancy = node.occupancy_label();
-                if !occupancy.is_empty() {
-                    row.push(theme.fg_span(color, format!(" ({occupancy})")));
-                }
+    /// a status-glyphed row (the selected state marked), its outgoing
+    /// transitions as connector rows (joins once, back edges marked, the
+    /// last-fired edges marked and colored). Returns the selected state's
+    /// line in `rows`.
+    /// The run's diagram: the SAME block diagram the machine view
+    /// draws, with the live overlay painted over it (the merged view's
+    /// one canvas — the run page's separate row renderer retired).
+    fn render_diagram(
+        theme: &Theme,
+        run: &FactoryRunSnapshot,
+        selected_state: Option<&str>,
+        rows: &mut Vec<Line>,
+    ) -> Option<usize> {
+        let overlay = Self::overlay_for(run);
+        let selected =
+            selected_state.and_then(|id| run.states.iter().position(|state| state.id == id));
+        let diagram = block_diagram(
+            theme,
+            &run.states,
+            &run.transitions,
+            selected,
+            Some(&overlay),
+        );
+        let mut selected_line = None;
+        let offset = rows.len();
+        for (index, line) in diagram.lines.into_iter().enumerate() {
+            if selected.is_some_and(|selected| diagram.node_rows[selected] == index) {
+                selected_line = Some(offset + index);
             }
-            if let Some(subagent) = &state.subagent {
-                row.push(theme.fg_span(ThemeColor::Dim, format!(" ({subagent})")));
-            }
-            let status_text =
-                node.map_or_else(|| "pending".to_string(), |node| node.status_line(state));
-            row.push(theme.fg_span(color, format!("  {status_text}")));
-            if state.entry {
-                row.push(theme.fg_span(ThemeColor::Dim, "  [entry]".to_string()));
-            }
-            rows.push(row);
-            // The outgoing edges under the source: single-source transitions
-            // render once; a join (a multi-source from list) renders once
-            // under its last source with the join label.
-            let mut edges: Vec<FactoryTransition> = Vec::new();
-            edges.extend(
-                run.transitions
-                    .iter()
-                    .filter(|transition| {
-                        transition.from.last().is_some_and(|from| from == &state.id)
-                    })
-                    .cloned(),
-            );
-            for edge in &edges {
-                let fired = run
-                    .last_fired
-                    .iter()
-                    .any(|candidate| candidate.matches(edge));
-                let (marker, marker_color) = edge_marker(edge, &order, position);
-                let mut row: Line = vec![Span::raw("   "), Span::raw("│ ")];
-                if fired {
-                    row.push(theme.fg_span(ThemeColor::Success, "»".to_string()));
-                }
-                row.push(theme.fg_span(
-                    if fired {
-                        ThemeColor::Success
-                    } else {
-                        marker_color
-                    },
-                    format!("{marker}▶ "),
-                ));
-                row.push(theme.fg_span(ThemeColor::MdLink, edge.to.clone()));
-                if edge.from.len() > 1 {
-                    row.push(
-                        theme.fg_span(ThemeColor::Dim, format!(" (join: {})", edge.edge_label())),
-                    );
-                }
-                if let Some(guard) = &edge.when {
-                    row.push(theme.fg_span(ThemeColor::Dim, format!(" when {guard}")));
-                }
-                rows.push(row);
-            }
+            rows.push(line);
         }
+        selected_line
+    }
+
+    /// The live overlay for one run: every state's status color and
+    /// glyph, its agent occupancy, and the spawned child sessions
+    /// nested under the box; the last-fired edges light the arrows.
+    fn overlay_for(run: &FactoryRunSnapshot) -> DiagramOverlay {
+        let run_short: String = run.run_id.chars().take(6).collect();
+        let mut nodes = std::collections::HashMap::new();
+        for state in &run.states {
+            let Some(node) = run.nodes.get(&state.id) else {
+                continue;
+            };
+            let (glyph, color) = node_glyph(&node.status);
+            let children: Vec<OverlayChild> = node
+                .instances
+                .iter()
+                // A pending instance with no child yet nests nothing:
+                // the rows list SPAWNED sessions only.
+                .filter(|instance| {
+                    instance
+                        .child
+                        .as_deref()
+                        .is_some_and(|child| !child.is_empty())
+                })
+                .map(|instance| {
+                    let (_, instance_color) = node_glyph(instance.status.as_str());
+                    // The node view's `#index · e<entry>` leads, so each
+                    // instance (a foreach, a re-entry) stays apart when the
+                    // row clips to the box.
+                    let name = state.subagent.as_deref().unwrap_or("agent");
+                    let label = format!(
+                        "#{} · e{} {run_short}-{name}",
+                        instance.index, instance.entry
+                    );
+                    OverlayChild {
+                        label,
+                        color: if instance.status == "running" {
+                            ThemeColor::Accent
+                        } else {
+                            instance_color
+                        },
+                    }
+                })
+                .collect();
+            nodes.insert(
+                state.id.clone(),
+                OverlayNode {
+                    color: if node.is_active() {
+                        ThemeColor::Accent
+                    } else {
+                        color
+                    },
+                    glyph: glyph.chars().next().unwrap_or('○'),
+                    occupancy: node.occupancy_label(),
+                    children,
+                },
+            );
+        }
+        let fired = run
+            .last_fired
+            .iter()
+            .map(|edge| DiagramOverlay::fired_key(&edge.from, &edge.to, edge.when.as_deref()))
+            .collect();
+        DiagramOverlay { nodes, fired }
     }
 }
 
 /// A compact duration: seconds under a minute, minutes under an hour.
-fn format_duration(ms: u64) -> String {
+pub(crate) fn format_duration(ms: u64) -> String {
     let seconds = ms / 1_000;
     if seconds < 60 {
         format!("{seconds}s")

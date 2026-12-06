@@ -99,10 +99,47 @@ fn print_mode_reports_provider_errors_as_exit_one() {
     assert!(!stderr.is_empty());
 }
 
+/// A `/refine` plans in the background, but its failure still fails the run
+/// once the disposal drain has awaited it — in both output modes. A
+/// successful refinement keeps exit 0.
+#[test]
+fn print_mode_refine_command_failure_exits_one() {
+    for (refiner_reply, expected_code) in [
+        ("not json", 1),
+        (r#"{"summary":"no changes","edits":[]}"#, 0),
+    ] {
+        for json_mode in [false, true] {
+            let home = isolated_home();
+            let script = serde_json::json!({ "responses": ["first answer", refiner_reply] });
+            let mut args = vec!["-p", "hello", "/refine"];
+            if json_mode {
+                args.splice(0..0, ["--mode", "json"]);
+            }
+            let (stdout, stderr, code) = run_in_home(home.path(), &args, &script);
+            assert_eq!(
+                code, expected_code,
+                "reply {refiner_reply:?}, json {json_mode}: stdout {stdout} stderr {stderr}"
+            );
+            let reported = if json_mode {
+                stdout.contains(r#""type":"refine_failed""#)
+            } else {
+                stderr.contains("pa-cli: refinement failed:")
+            };
+            assert_eq!(
+                reported,
+                expected_code == 1,
+                "stdout {stdout} stderr {stderr}"
+            );
+        }
+    }
+}
+
 // Session persistence (headless print sessions must land on disk).
 
+/// Under the canonical temp root: sessions record the canonical cwd, and
+/// macOS temp dirs sit behind the /var -> /private/var symlink.
 fn isolated_home() -> tempfile::TempDir {
-    tempfile::TempDir::new().unwrap()
+    tempfile::TempDir::new_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
 }
 
 fn run_in_home(
@@ -807,11 +844,11 @@ fn print_mode_json_streams_the_threshold_compaction_pair() {
             "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 10 }
         }),
     );
-    // A small context window: the ~8.1k seed turn stays below the 15_808
-    // ceiling (24k - 4_096 output - 4_096 headroom), and the ~12k-token
-    // crossing turn pushes past it.
+    // The session-scoped faux cache counts the ~8.1k seed prompt as input
+    // plus cache-write tokens. It stays below the 23_808 ceiling (32k -
+    // 4_096 output - 4_096 headroom); the crossing turn exceeds it.
     let script = serde_json::json!({
-        "contextWindow": 24000,
+        "contextWindow": 32000,
         "responses": [
             {"text": "seed reply"},
             {"text": "crossing reply"},
@@ -1073,4 +1110,48 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
             files.iter().all(|path| *path == empty)
         }
     );
+}
+
+/// A provider-qualified `--model` the catalog misses runs on a custom id, never
+/// silently: the resolver's warning reaches stderr once.
+#[test]
+fn print_mode_warns_once_when_the_model_selection_is_inexact() {
+    let home = isolated_home();
+    let agent_dir = home.path().join(".prime/agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({ "providers": { "anthropic": {
+            "api": "openai-completions", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": "synthetic-only",
+            "models": [{ "id": "claude-opus-4-7" }]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({ "retry": { "enabled": false } }).to_string(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+        .args([
+            "-p",
+            "hi",
+            "--no-session",
+            "--model",
+            "anthropic/no-such-model",
+        ])
+        .env("HOME", home.path())
+        .env_remove("PRIME_AGENT_FAUX_SCRIPT")
+        .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
+        .env_remove("RLM_DEPTH")
+        .current_dir(home.path())
+        .output()
+        .expect("binary present");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warnings = stderr
+        .lines()
+        .filter(|line| line.starts_with("Warning: ") && line.contains("no-such-model"))
+        .count();
+    assert_eq!(warnings, 1, "stderr: {stderr}");
 }

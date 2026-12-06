@@ -157,13 +157,27 @@ fn tier_argument_completions_list_filter_and_mark_current() {
 fn slash_completion_applies_separator_by_argument() {
     let provider = provider("/tmp");
     // Argument-taking command: completes into the parameter position.
-    let result = provider.apply_completion(&["/goa".to_string()], 0, 4, &item("goal"), "/goa");
+    let result = provider.apply_completion(&["/goa".to_string()], 0, 4, &item("goal"));
     assert_eq!(result.lines[0], "/goal ");
     assert_eq!(result.cursor_col, 6);
     // Bare command: no trailing separator.
-    let result = provider.apply_completion(&["/refi".to_string()], 0, 5, &item("refine"), "/refi");
+    let result = provider.apply_completion(&["/refi".to_string()], 0, 5, &item("refine"));
     assert_eq!(result.lines[0], "/refine");
     assert_eq!(result.cursor_col, 7);
+}
+
+/// Accepting an argument item replaces the whole typed argument, a trailing space included; a
+/// forced path completion there still replaces only the path token.
+#[test]
+fn argument_completion_replaces_the_typed_argument() {
+    let mut provider = provider("/tmp");
+    provider.set_argument_completions("tier", vec![item("default")]);
+    let result = provider.apply_completion(&["/tier de ".to_string()], 0, 9, &item("default"));
+    assert_eq!(result.lines[0], "/tier default");
+    assert_eq!(result.cursor_col, 13);
+    let result =
+        provider.apply_completion(&["/tier a src/ma".to_string()], 0, 14, &item("src/main.rs"));
+    assert_eq!(result.lines[0], "/tier a src/main.rs");
 }
 
 #[test]
@@ -188,6 +202,12 @@ fn path_completion_lists_directories_first() {
         values.iter().position(|v| *v == "./main.rs").unwrap()
             > values.iter().position(|v| *v == "./src/").unwrap()
     );
+    // `=` and quotes delimit a path token.
+    for text in ["--config=./ma", "'./ma"] {
+        let suggestions =
+            ready(provider.get_suggestions(&[text.to_string()], 0, text.chars().count(), false));
+        assert_eq!(suggestions.items[0].value, "./main.rs");
+    }
     // Non-path tokens do not trigger on natural typing.
     assert!(provider
         .get_suggestions(&["hello wor".to_string()], 0, 9, false)
@@ -254,20 +274,15 @@ fn at_prefix_lists_nested_fuzzy_matches() {
     std::fs::write(base.join(".hidden/partial"), "x").expect("write");
     std::fs::write(base.join(".git/partial"), "x").expect("write");
     std::fs::write(base.join("other.md"), "x").expect("write");
+    std::fs::write(base.join("shot\u{202F}AM.png"), "x").expect("write");
     let provider = provider(base.to_str().unwrap());
     let values = |text: &str| -> Vec<String> {
-        match provider.get_suggestions(&[text.to_string()], 0, text.chars().count(), false) {
-            Some(SuggestionLookup::Searching(search)) => search
-                .results
-                .recv()
-                .expect("the search finishes")
-                .expect("suggestions")
-                .items
-                .into_iter()
-                .map(|item| item.value)
-                .collect(),
-            other => panic!("expected a searching lookup, got {other:?}"),
-        }
+        at_suggestions(&provider, text)
+            .expect("suggestions")
+            .items
+            .into_iter()
+            .map(|item| item.value)
+            .collect()
     };
     // The exact `.hidden/partial` name sorts ahead of the
     // `partial_match.rs` prefix match; `.git` never lists.
@@ -276,6 +291,9 @@ fn at_prefix_lists_nested_fuzzy_matches() {
         ["@.hidden/partial", "@src/deep/partial_match.rs"]
     );
     assert_eq!(values("@src/par"), ["@src/deep/partial_match.rs"]);
+    assert_eq!(values("cfg=@src/par"), ["@src/deep/partial_match.rs"]);
+    // Any whitespace in a name quotes it (macOS screenshots carry U+202F).
+    assert_eq!(values("@shot"), ["@\"shot\u{202F}AM.png\""]);
     let item = CompletionItem {
         value: "@src/deep/partial_match.rs".to_string(),
         label: "partial_match.rs".to_string(),
@@ -283,7 +301,7 @@ fn at_prefix_lists_nested_fuzzy_matches() {
         argument_hint: None,
         source_tag: None,
     };
-    let result = provider.apply_completion(&["see @partial".to_string()], 0, 12, &item, "@partial");
+    let result = provider.apply_completion(&["see @partial".to_string()], 0, 12, &item);
     assert_eq!(result.lines[0], "see @src/deep/partial_match.rs ");
     assert_eq!(result.cursor_col, 31);
 }
@@ -310,12 +328,7 @@ fn render_uses_the_menu_panel_grammar() {
             source_tag: None,
         })
         .collect();
-    let state = AutocompleteState::new(
-        items,
-        5,
-        "/".to_string(),
-        Some(SuggestionKind::SlashCommand),
-    );
+    let state = AutocompleteState::new(items, 5, Some(SuggestionKind::SlashCommand));
     let lines = state.render(&theme(), 60);
     let text = |line: &Line| -> String { line.iter().map(|s| s.content.as_str()).collect() };
     let rendered: Vec<String> = lines.iter().map(text).collect();
@@ -331,7 +344,7 @@ fn render_uses_the_menu_panel_grammar() {
 
 #[test]
 fn empty_items_render_the_shared_no_match_row() {
-    let state = AutocompleteState::new(Vec::new(), 5, String::new(), None);
+    let state = AutocompleteState::new(Vec::new(), 5, None);
     let lines = state.render(&theme(), 40);
     let text: String = lines[0].iter().map(|s| s.content.as_str()).collect();
     assert_eq!(text, "  No matching commands");
@@ -346,12 +359,7 @@ fn narrow_renders_never_exceed_the_frame_width() {
         .chain((1..7).map(|index| item(&format!("cmd{index}"))))
         .collect();
     for width in [4usize, 6, 9, 40] {
-        let state = AutocompleteState::new(
-            items.clone(),
-            5,
-            "/".to_string(),
-            Some(SuggestionKind::SlashCommand),
-        );
+        let state = AutocompleteState::new(items.clone(), 5, Some(SuggestionKind::SlashCommand));
         for line in &state.render(&theme(), width) {
             assert!(
                 crate::width::spans_width(line) <= width,
@@ -359,7 +367,7 @@ fn narrow_renders_never_exceed_the_frame_width() {
             );
         }
     }
-    let empty = AutocompleteState::new(Vec::new(), 5, String::new(), None);
+    let empty = AutocompleteState::new(Vec::new(), 5, None);
     for line in &empty.render(&theme(), 6) {
         assert!(
             crate::width::spans_width(line) <= 6,
@@ -373,7 +381,6 @@ fn best_match_prefers_exact_then_prefix() {
     let state = AutocompleteState::new(
         vec![item("help"), item("hello")],
         5,
-        "/hel".to_string(),
         Some(SuggestionKind::SlashCommand),
     );
     assert_eq!(state.best_match_index("hel"), Some(0));
@@ -472,8 +479,7 @@ fn skill_completions_apply_through_the_slash_path() {
     // submission (the file path would drop it).
     let provider = provider_with_skill("/tmp");
     let item = item("skill:brainstorm");
-    let result =
-        provider.apply_completion(&["/skill:brain".to_string()], 0, 12, &item, "/skill:brain");
+    let result = provider.apply_completion(&["/skill:brain".to_string()], 0, 12, &item);
     assert_eq!(result.lines[0], "/skill:brainstorm ");
     assert_eq!(result.cursor_col, "/skill:brainstorm ".chars().count());
 }
@@ -572,12 +578,7 @@ fn render_shows_the_source_tag_as_a_trailing_segment() {
     let mut described = item("skill:web-search");
     described.description = Some("Search Google".to_string());
     described.source_tag = Some("#user".to_string());
-    let state = AutocompleteState::new(
-        vec![described],
-        5,
-        "/skill:web".to_string(),
-        Some(SuggestionKind::SlashCommand),
-    );
+    let state = AutocompleteState::new(vec![described], 5, Some(SuggestionKind::SlashCommand));
     let rendered = state.render(&theme(), 80);
     let all: String = rendered
         .iter()
@@ -601,17 +602,23 @@ fn render_shows_the_source_tag_as_a_trailing_segment() {
     );
 }
 
-/// The `@` suggestion items of one provider query, waiting for the background search.
-fn at_values(provider: &CombinedAutocompleteProvider, text: &str) -> Vec<CompletionItem> {
+/// One `@` provider query's answer: the built index's inline one, or the background
+/// walk's once it finishes.
+fn at_suggestions(provider: &CombinedAutocompleteProvider, text: &str) -> Option<Suggestions> {
     match provider.get_suggestions(&[text.to_string()], 0, text.chars().count(), false) {
-        Some(SuggestionLookup::Searching(search)) => search
-            .results
-            .recv()
-            .expect("the search finishes")
-            .map(|suggestions| suggestions.items)
-            .unwrap_or_default(),
-        other => panic!("expected a searching lookup, got {other:?}"),
+        Some(SuggestionLookup::Searching(search)) => {
+            search.results.recv().expect("the search finishes")
+        }
+        Some(SuggestionLookup::Ready(suggestions)) => Some(suggestions),
+        None => None,
     }
+}
+
+/// The `@` suggestion items of one provider query.
+fn at_values(provider: &CombinedAutocompleteProvider, text: &str) -> Vec<CompletionItem> {
+    at_suggestions(provider, text)
+        .map(|suggestions| suggestions.items)
+        .unwrap_or_default()
 }
 
 /// The `@` item values of one provider query.
@@ -620,6 +627,27 @@ fn at_item_values(provider: &CombinedAutocompleteProvider, text: &str) -> Vec<St
         .into_iter()
         .map(|item| item.value)
         .collect()
+}
+
+/// A completion keeps the typed quote, switching to the other one for a path holding it, and
+/// the typed escape form on macOS/Linux.
+#[test]
+fn at_completion_keeps_the_typed_quoting() {
+    let base = tempfile::TempDir::new().expect("temp dir");
+    std::fs::create_dir_all(base.path().join("my target")).expect("mkdir");
+    std::fs::write(base.path().join("it's.md"), "x").expect("write");
+    let provider = provider(base.path().to_str().expect("utf8"));
+    assert_eq!(at_item_values(&provider, "@'my"), ["@'my target/'"]);
+    assert_eq!(at_item_values(&provider, "@'it"), ["@\"it's.md\""]);
+    // Accepting it before the typed closing quote replaces that quote too.
+    let result = provider.apply_completion(&["@'it'".to_string()], 0, 4, &item("@\"it's.md\""));
+    assert_eq!(result.lines[0], "@\"it's.md\" ");
+    // A quote that is a name char, not the closing quote, stays after the cursor.
+    let result =
+        provider.apply_completion(&["@'it's.md'".to_string()], 0, 4, &item("@\"it's.md\""));
+    assert_eq!(result.lines[0], "@\"it's.md\" 's.md'");
+    #[cfg(not(windows))]
+    assert_eq!(at_item_values(&provider, r"@my\ ta"), [r"@my\ target/"]);
 }
 
 /// A typed directory scope with an empty query lists the directory's children.
@@ -747,6 +775,21 @@ fn at_index_matches_the_walk_suggestions() {
     }
 }
 
+#[test]
+fn at_lookup_answers_inline_from_a_built_index() {
+    let outer = parity_fixture();
+    let base = outer.path().join("base");
+    let provider = provider(base.to_str().expect("utf8"));
+    assert!(provider
+        .file_index
+        .build(&base, file_index::MAX_INDEX_ENTRIES));
+    let text = "@par";
+    assert!(matches!(
+        provider.get_suggestions(&[text.to_string()], 0, text.len(), false),
+        Some(SuggestionLookup::Ready(_))
+    ));
+}
+
 /// A xorshift generator: the random trees need no dependency.
 struct XorShift(u64);
 
@@ -861,9 +904,14 @@ fn at_index_matches_the_walk_on_random_trees() {
             let mut walks: HashMap<std::path::PathBuf, Vec<String>> = HashMap::new();
             for query in random_queries(&forms, &mut rng) {
                 let at_prefix = format!("@{query}");
+                let token = crate::path_token::at_token_before(
+                    &at_prefix.chars().collect::<Vec<_>>(),
+                    None,
+                )
+                .expect("token");
                 let mut matched = 0;
                 let expected =
-                    fuzzy_file_search::resolve_search(&base, &at_prefix, &cancel, |search, _| {
+                    fuzzy_file_search::resolve_search(&base, &token, &cancel, |search, _| {
                         let walk =
                             walks
                                 .entry(search.walk_base.to_path_buf())

@@ -61,32 +61,10 @@ Prime Agent combines a persistent Python control environment with durable harnes
 - **Everything is programmatic:** a persistent Python REPL is the built-in model tool; file operations, shell commands, tool use, subagents, and context management happen through code.
 - **Subagents are built in:** `rlm.spawn(...)` spawns real child agents for parallel or background work and returns their results programmatically.
 - **The harness can improve:** `/refine` reviews the current trajectory and can apply small, evidence-backed updates to supplemental harness state. It never rewrites the immutable base system prompt, and recorded snapshots support rollback.
-- **Skills are executable:** skills are importable Python packages, and the built-in skill creator can turn recurring workflows into project or personal skills.
+- **Skills can be executable:** Python skills in your user configuration are imported into the kernel; repository skills provide Markdown instructions without automatic code execution.
 - **Sessions run in the background:** daemon-backed agents keep running when the terminal disconnects and can be reattached later.
 - **Agents communicate directly:** running agents can exchange messages and orchestrate one another without routing everything through the user.
 - **Long tasks keep moving:** automatic compaction, persistent goals, heartbeats, schedules, autonomous mode, and retained subagents preserve progress across turns and terminal sessions.
-
-## Slack
-
-Connect Slack from `/mcp` or run `/mcp login slack` inside Prime Agent to search
-your workspace and use Slack tools. See the [Slack connector guide](docs/slack-mcp.md)
-for OAuth setup and troubleshooting.
-
-## Clipboard over SSH and tmux
-
-Prime Agent uses the local clipboard tool (such as `pbcopy`) when available. In tmux it asks the attached tmux client to forward a clipboard buffer if that client advertises the `Ms` capability. This works with tmux's default `set-clipboard external`, unlike application-origin OSC 52. Without tmux, remote copies request delivery using OSC 52. Terminal requests cannot confirm that your local clipboard changed, so Prime Agent reports them as unconfirmed.
-
-Nested tmux servers and terminals may still block delivery. An outer tmux with `set-clipboard external` can reject the inner server's OSC 52. In that case, run `tmux set -s set-clipboard on` on the outer server, or use native terminal selection (Shift-drag in most terminals; Option-drag in iTerm2) followed by Cmd-C. macOS Terminal.app does not support OSC 52; iTerm2 requires its “Applications in terminal may access clipboard” setting.
-
-## Custom certificate authorities
-
-HTTPS requests trust your operating system's trust store together with the bundled Mozilla roots. For servers behind a custom CA, point `NODE_EXTRA_CA_CERTS` at a PEM bundle of your CA certificates — the same variable the Node/TypeScript build honors:
-
-```bash
-export NODE_EXTRA_CA_CERTS=/path/to/your-ca.pem
-```
-
-Each transport reads the variable once when its first client is initialized. The background daemon keeps the environment it started with, so run `prime-agent shutdown` after changing it.
 
 ## Getting Started
 
@@ -113,6 +91,16 @@ prime-agent doctor [--fix]           # Inspect or repair background services
 prime-agent update [--force]         # Update Prime Agent
 prime-agent shutdown [--force]       # Stop every agent, worker, and background service
 ```
+
+Prime Agent can also serve the Agent2Agent (A2A) 1.0 protocol, so any A2A client can drive it:
+
+```bash
+prime-agent --mode a2a                                    # Serve A2A on http://127.0.0.1:7800
+PRIME_AGENT_A2A_TOKEN=<secret> prime-agent --mode a2a --a2a-port 7800
+curl http://127.0.0.1:7800/.well-known/agent-card.json    # Public agent card
+```
+
+Each A2A `contextId` gets its own Prime Agent session, and its tasks run one at a time. A task is one prompt turn, plus the follow-up turns of the work it started (subagents, goal and autonomous continuations); replies stream over SSE. Every route except the agent card requires `Authorization: Bearer <token>`. Without `PRIME_AGENT_A2A_TOKEN`, the mode mints a token for the run, writes it to an owner-only file in the agent dir, and prints the path. To serve several clients, pass `--a2a-clients <file>` instead: a JSON object mapping each client name to its own token, such as `{"ci": "<token>", "dashboard": "<token>"}`. Each client sees only the tasks and contexts it created; another client's task answers like an unknown one, and the same `contextId` from two clients is two conversations. A message whose `acceptedOutputModes` excludes the card's output mode (`text/markdown`) is refused. `CancelTask` stops the task's turn, its queued input, its subagents, and any goal or autonomous loop. `--a2a-max-contexts` (default 64) caps the conversations that hold a live worker; a new `contextId` beyond it is refused. Behind a TLS front, `--a2a-public-url` sets the URL the card advertises. Contexts and tasks live in the server's memory: after a restart, a reused `contextId` starts a new conversation.
 
 ## Built for Long-Running Work
 Prime Agent is built for long-running work, especially for evaluations in research. These features are available in the TUI, and when run autonomously.
@@ -146,30 +134,3 @@ If you use this codebase in your research, please cite Prime Agent:
 ```
 
 Available at [https://arxiv.org/abs/2608.23552](https://arxiv.org/abs/2608.23552).
-
-### Automatic compaction settings
-
-`/settings` exposes the global automatic compaction percentage in five-point steps,
-with a 95% default. A saved off-grid percentage stays selectable. The effective
-trigger also reserves room for retained history and summaries; the model's input
-and requested-output ceiling always takes priority. Manual compaction budgets are
-unchanged. The underlying `compaction.thresholdPercent` setting accepts 1–100,
-including fractional values; project settings can override the global setting.
-
-For per-model early compaction, use the existing provider-scoped
-`modelOverrides.<id>.contextWindow` option in `models.json`, for example:
-
-```json
-{
-  "providers": {
-    "prime-inference": {
-      "modelOverrides": {
-        "your-model-id": { "contextWindow": 524288 }
-      }
-    }
-  }
-}
-```
-
-Use the actual model ID for your provider. This sets that model's effective context
-window; it does not change every model's global compaction percentage.

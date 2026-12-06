@@ -8,7 +8,8 @@ use pa_core::session_engine::provider_adapter::{
 };
 
 use crate::print_runtime::{
-    ChildLane, HeadlessEmbedding, HeadlessEngine, ProviderTargetSlot, RunOptions,
+    ChildLane, HeadlessEmbedding, HeadlessEmbeddingFields, HeadlessEngine, ProviderTargetSlot,
+    RunOptions,
 };
 
 /// The parsed `PRIME_AGENT_FAUX_SCRIPT` (the whole-process verification
@@ -75,7 +76,9 @@ pub(crate) async fn build_faux_engine_with(
                 return Err("a real-provider child builds through the headless builder".to_string());
             }
         },
-        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc => ("faux".to_string(), None),
+        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => {
+            ("faux".to_string(), None)
+        }
     };
     let registration =
         pa_ai::faux::register_faux_provider(pa_ai::faux::RegisterFauxProviderOptions {
@@ -109,7 +112,7 @@ pub(crate) async fn build_faux_engine_with(
         HeadlessEmbedding::Child(overrides) => {
             Some(pa_core::session_engine::provider_adapter::map_thinking_level(overrides.thinking))
         }
-        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc => {
+        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => {
             Some(super::resolve_thinking_level(config, &model))
         }
     };
@@ -124,20 +127,22 @@ pub(crate) async fn build_faux_engine_with(
     let stream_fn = switchable_stream_fn(std::sync::Arc::clone(&provider_target));
     // The faux path shares the session-manager wiring with the real provider
     // path so binary-level tests can verify persistence without the network.
-    let (rlm_subagent_host, extra_host_handlers, rlm_depth) = match embedding {
-        HeadlessEmbedding::Rpc => (None, None, None),
-        HeadlessEmbedding::Root { node } => {
-            let (host, handlers) = crate::print_rlm::inline_subagent_wiring(node);
-            (Some(host), Some(handlers), None)
-        }
-        HeadlessEmbedding::Child(overrides) => {
-            let (host, handlers) = crate::print_rlm::inline_subagent_wiring(&overrides.node);
-            (Some(host), Some(handlers), Some(overrides.node.depth))
-        }
-    };
+    let HeadlessEmbeddingFields {
+        rlm_subagent_host,
+        extra_host_handlers,
+        rlm_depth,
+        factory_child,
+        factory_contract,
+        bash_wake,
+        rpc_bash_wake,
+        on_late_sent_agent_message,
+        kernel_ready_gate,
+    } = super::headless_embedding_fields(embedding);
     let engine = pa_core::session_engine::engine::create_session(
         pa_core::session_engine::engine::SessionEngineConfig {
-            on_late_sent_agent_message: None,
+            cell_wake: None,
+            on_background_cell: None,
+            on_late_sent_agent_message,
             cron_store: None,
             // Faux verification harness: no product telemetry.
             semantic_edges: None,
@@ -153,8 +158,6 @@ pub(crate) async fn build_faux_engine_with(
             tools: super::builtin_tools(&config.cwd),
             custom_system_prompt: config.system_prompt.clone(),
             prompt_guidelines: config.append_system_prompt.clone(),
-            generic_mcp_servers: vec![],
-            allow_recursion: None,
             session_manager,
             extra_host_handlers,
             conversation_log_path: None,
@@ -162,14 +165,23 @@ pub(crate) async fn build_faux_engine_with(
             additional_prompt_paths: vec![],
             extra_builtin_skill_overrides: vec![],
             rlm_subagent_host,
-            rlm_usage_store: None,
+            usage_store: None,
+
+            inbox: None,
             progress_note_emit: None,
             rlm_depth,
+            factory_child,
+            factory_contract,
+            refine_child: false,
             daemonless: true,
             model_info: Some(model.clone()),
             // A Rust-only verification harness: no background kernel boot in tests.
             prewarm_ipython_kernel: None,
-            on_background_work_settled: None,
+            kernel_ready_gate,
+            // The background-bash wake pair, the same seam the real
+            // provider path wires (the scripted e2es drive the wake).
+            bash_notice_wake: Some(std::sync::Arc::clone(&bash_wake)),
+            on_background_work_settled: Some(bash_wake),
             queued_goal_context_purge: None,
             queued_steering_probe: None,
             should_stop_after_turn: None,
@@ -183,6 +195,7 @@ pub(crate) async fn build_faux_engine_with(
         model,
         api_key: None,
         provider_target,
+        rpc_bash_wake,
     })
 }
 

@@ -15,7 +15,11 @@
 //! `script` seam is the faux provider contract; the product never sets it.
 #![cfg(unix)]
 
+#[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::fmt::Write as _;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -109,6 +113,7 @@ impl Drop for DetachedDaemon {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn child_pids_of(ppid: u32) -> Vec<u32> {
     let mut pids = Vec::new();
     let entries = std::fs::read_dir("/proc").expect("read /proc");
@@ -137,6 +142,7 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
 
 /// Liveness that ignores zombies: a detached child nobody reaps keeps its
 /// `/proc` entry, so path existence alone would call an exited process alive.
+#[cfg(target_os = "linux")]
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -147,6 +153,30 @@ fn process_alive(pid: u32) -> bool {
     };
     let state = rest.split_whitespace().next().unwrap_or_default();
     !state.starts_with('Z') && !state.starts_with('X')
+}
+
+/// The children of `ppid` without `/proc`: one `ps` listing of every pid's parent.
+#[cfg(not(target_os = "linux"))]
+fn child_pids_of(parent_pid: u32) -> Vec<u32> {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let parent: u32 = fields.next()?.parse().ok()?;
+            (parent == parent_pid).then_some(pid)
+        })
+        .collect()
+}
+
+/// Liveness without `/proc`: the platform probe, which also reads zombies as dead.
+#[cfg(not(target_os = "linux"))]
+fn process_alive(pid: u32) -> bool {
+    pa_types::platform::process::is_process_alive(pid).unwrap_or(false)
 }
 
 /// Shut the supervisor down by protocol and assert it, its workers, and its
@@ -187,6 +217,9 @@ fn assert_daemon_stops_clean(socket: &Path) {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Only Linux can prove the listener closed (`unix_listener_definitely_closed`);
+    // elsewhere the exit cleanup keeps the file for the next bind to reclaim.
+    #[cfg(target_os = "linux")]
     assert!(
         !socket.exists(),
         "the spawned supervisor removed its socket file"
@@ -273,6 +306,8 @@ async fn run_headless_bounded(
 /// Kill supervisors leaked by earlier runs (a dead binary runs no `Drop`, so
 /// its daemons are reparented to init): a daemon matches when its socket dir
 /// is a `tempfile`-created `.tmpXXXXXX` dir and its parent is dead.
+/// Linux only: it walks `/proc`, and pairs with the Linux-only parent-death signal.
+#[cfg(target_os = "linux")]
 fn sweep_orphan_test_daemons() {
     static SWEEPED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if SWEEPED.set(()).is_err() {
@@ -343,6 +378,7 @@ fn sweep_orphan_test_daemons() {
 
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(dir: &Path) -> Supervisor {
+    #[cfg(target_os = "linux")]
     sweep_orphan_test_daemons();
     let socket = dir.join("daemon.sock");
     let agent_dir = dir.join("agent");
@@ -393,6 +429,7 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     command.env("PA_DAEMON_WORKER_CONNECT_TIMEOUT_MS", "90000");
     // Die with this test binary: the kernel SIGKILLs a supervisor that gets
     // reparented to init; the guard's protocol teardown stays the exit path.
+    #[cfg(target_os = "linux")]
     unsafe {
         command.pre_exec(move || {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -400,14 +437,8 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
         });
     }
     let child = command.spawn().expect("spawn prime-agent --mode daemon");
-    let deadline = Instant::now() + Duration::from_mins(1);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Supervisor { child, socket };
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("supervisor socket never appeared");
+    daemon_socket::wait_until_listening(&socket, Duration::from_mins(1));
+    Supervisor { child, socket }
 }
 
 /// Create a live session through the daemon protocol, writing the scripted engine config first.
@@ -474,7 +505,6 @@ async fn tui_attaches_prompts_streams_lists_and_switches() {
     .await;
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -1019,7 +1049,7 @@ async fn fresh_home_runs_the_full_sign_in_flow_to_completion() {
             wait_render("Paste a Prime API key below:"),
             pa_tui::interactive::HeadlessStep::Type("faux-prime-key".to_string()),
             enter(),
-            wait_render("Connect other providers, or continue."),
+            wait_render("Prime Inference is your default. Connect other providers, or continue."),
             down(),
             enter(),
             wait_render("Enter API key"),
@@ -1053,7 +1083,7 @@ async fn fresh_home_runs_the_full_sign_in_flow_to_completion() {
         "the paste prompt mounted inside the pane:\n{rendered}"
     );
     assert!(
-        rendered.contains("Connect other providers, or continue."),
+        rendered.contains("Prime Inference is your default. Connect other providers, or continue."),
         "the providers picker rendered:\n{rendered}"
     );
     assert!(
@@ -1280,7 +1310,6 @@ async fn ensure_daemon_running_spawns_supervisor_and_tui_attaches() {
     .expect("write script");
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -1362,7 +1391,6 @@ async fn tui_dispatches_slash_commands_menu_and_suggestions() {
     ] });
     std::fs::write(dir.path().join("script.json"), script.to_string()).expect("write script");
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -1566,8 +1594,7 @@ async fn tui_model_picker_applies_and_effort_reports() {
         &pa_core::auth::AuthStorageData::default(),
         std::sync::Arc::new(pa_core::auth::NoOAuth),
     );
-    let mut registry = pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
-    registry.load_private_authorization_from_cache();
+    let registry = pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
     let catalog: Vec<pa_types::ai::Model> = registry.get_available().into_iter().cloned().collect();
     assert_eq!(catalog.len(), 1, "the models.json model resolves available");
     assert_eq!(
@@ -1576,7 +1603,6 @@ async fn tui_model_picker_applies_and_effort_reports() {
     );
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -1715,14 +1741,12 @@ async fn tui_effort_applies_on_a_map_addressable_model_without_the_reasoning_fla
         &pa_core::auth::AuthStorageData::default(),
         std::sync::Arc::new(pa_core::auth::NoOAuth),
     );
-    let mut registry = pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
-    registry.load_private_authorization_from_cache();
+    let registry = pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
     let catalog: Vec<pa_types::ai::Model> = registry.get_available().into_iter().cloned().collect();
     assert_eq!(catalog.len(), 1, "the models.json model resolves available");
     assert_eq!(catalog[0].id, "chat-plus");
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -1821,7 +1845,6 @@ async fn tui_compact_on_a_short_session_warns_nothing_to_compact() {
     let script = serde_json::json!({ "engine": "faux", "responses": [] });
     std::fs::write(dir.path().join("script.json"), script.to_string()).expect("write script");
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -1940,7 +1963,6 @@ async fn tui_compact_shows_the_loader_then_the_summary_and_rebuilds() {
     });
     std::fs::write(dir.path().join("script.json"), script.to_string()).expect("write script");
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -2110,7 +2132,6 @@ async fn tui_session_tree_navigates_forks_and_clones() {
     });
     std::fs::write(dir.path().join("script.json"), script.to_string()).expect("write script");
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -2284,7 +2305,6 @@ async fn tui_big_streamed_turns_render_at_the_producer_rate() {
     });
     std::fs::write(dir.path().join("script.json"), script.to_string()).expect("write script");
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -2379,6 +2399,53 @@ async fn tui_big_streamed_turns_render_at_the_producer_rate() {
     drop(supervisor);
 }
 
+/// A `WaitIdle` barrier held by a running turn parks the loop. The plan's input sender closes
+/// once its last step is queued; a loop that kept polling the closed channel never parked,
+/// starving the daemon reader on this current-thread runtime, so under CPU load the turn end
+/// reached the barrier minutes late. The spin shows as the loop thread's CPU time.
+#[tokio::test]
+async fn tui_wait_idle_barrier_parks_while_the_turn_runs() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let session_dir = dir.path().join("agent").join("sessions");
+    std::fs::create_dir_all(&session_dir).expect("session dir");
+    let supervisor = spawn_supervisor(dir.path());
+    let script = serde_json::json!({ "responses": [{ "text": "held reply", "delayMs": 4_000 }] });
+    std::fs::write(dir.path().join("script.json"), script.to_string()).expect("write script");
+    let options = base_options(&supervisor, dir.path(), &session_dir);
+    let plan = pa_tui::interactive::HeadlessPlan {
+        steps: vec![
+            pa_tui::interactive::HeadlessStep::Submit("hold".to_string()),
+            pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 45_000 },
+        ],
+        width: 100,
+        height: 30,
+    };
+    let thread_cpu = || {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) },
+            0
+        );
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    };
+    let cpu_before = thread_cpu();
+    let started = Instant::now();
+    let outcome = run_headless_bounded(options, plan)
+        .await
+        .expect("interactive run");
+    let cpu = thread_cpu().saturating_sub(cpu_before);
+    let wall = started.elapsed();
+    assert_eq!(outcome.last_assistant_text.as_deref(), Some("held reply"));
+    assert!(
+        cpu < wall / 5,
+        "the loop thread burned {cpu:?} of CPU over a {wall:?} run: the barrier spun instead of parking"
+    );
+    drop(supervisor);
+}
+
 /// A settings fixture rebinding `app.tools.expand` to `ctrl+alt+x` drives the surface.
 #[tokio::test]
 async fn tui_renders_and_fires_user_keybindings_from_settings() {
@@ -2402,7 +2469,6 @@ async fn tui_renders_and_fires_user_keybindings_from_settings() {
     std::fs::write(dir.path().join("script.json"), script.to_string()).expect("write script");
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -2484,18 +2550,20 @@ async fn tui_renders_and_fires_user_keybindings_from_settings() {
         .await
         .expect("interactive run");
     let rendered = outcome.frames.join("\n");
+    // The host label: macOS renders alt as Option.
+    let override_key = pa_tui::keybindings::format_key_text("ctrl+alt+x");
 
     // The hint renders the user's binding, not the default (operator directive 2026-09-28).
     assert!(
-        rendered.contains("Collapsed mode (Ctrl+Alt+X to expand)"),
+        rendered.contains(&format!("Collapsed mode ({override_key} to expand)")),
         "the prompt-context hint renders the override:\n{rendered}"
     );
     assert!(
-        rendered.contains("Details mode (Ctrl+Alt+X to expand)"),
+        rendered.contains(&format!("Details mode ({override_key} to expand)")),
         "the override key cycled conversation detail:\n{rendered}"
     );
     assert!(
-        !rendered.contains("Expanded mode (Ctrl+Alt+X to collapse)"),
+        !rendered.contains(&format!("Expanded mode ({override_key} to collapse)")),
         "the default ctrl+o must not cycle after the override:\n{rendered}"
     );
     assert!(
@@ -2512,8 +2580,11 @@ async fn tui_renders_and_fires_user_keybindings_from_settings() {
         "the End key jumped the panel to the guide's bottom:\n{rendered}"
     );
     // The removed default key is gone (no other default binding uses ctrl+o).
+    // A whole key label only: macOS's `Ctrl+Option+X` starts with `Ctrl+O`.
     assert!(
-        !rendered.contains("Ctrl+O"),
+        !rendered
+            .match_indices("Ctrl+O")
+            .any(|(at, label)| !rendered[at + label.len()..].starts_with(char::is_alphanumeric)),
         "the hotkeys guide must not show the removed default:\n{rendered}"
     );
     // The guide stayed out of the transcript (the operator's no-flooding
@@ -2524,7 +2595,7 @@ async fn tui_renders_and_fires_user_keybindings_from_settings() {
         "the hotkeys guide never lands in the transcript:\n{last}"
     );
     assert!(
-        last.contains("Details mode (Ctrl+Alt+X to expand)"),
+        last.contains(&format!("Details mode ({override_key} to expand)")),
         "the dock returned after the panel closed:\n{last}"
     );
     drop(supervisor);
@@ -2552,7 +2623,6 @@ async fn tui_prompts_queued_behind_a_turn_render_the_queue_strip() {
     std::fs::write(&script_path, script.to_string()).expect("write script");
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -2659,7 +2729,6 @@ async fn tui_flagged_model_turn_reports_the_ts_preflight_error_without_credentia
     }))
     .expect("catalog entry");
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -2782,8 +2851,7 @@ async fn tui_model_pick_refreshes_the_label_and_the_next_turn_resolves() {
         &pa_core::auth::AuthStorageData::default(),
         std::sync::Arc::new(pa_core::auth::NoOAuth),
     );
-    let mut registry = pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
-    registry.load_private_authorization_from_cache();
+    let registry = pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
     let catalog: Vec<pa_types::ai::Model> = registry.get_available().into_iter().cloned().collect();
     assert_eq!(
         catalog.len(),
@@ -2791,7 +2859,6 @@ async fn tui_model_pick_refreshes_the_label_and_the_next_turn_resolves() {
         "both models.json models resolve available"
     );
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -2861,10 +2928,9 @@ async fn tui_model_pick_refreshes_the_label_and_the_next_turn_resolves() {
     drop(supervisor);
 }
 
-/// `--models` scope end to end: the cycle keys walk the session's scope
-/// order, not the catalog's (mock-2 must never appear).
+/// The cycle keys walk the available catalog end to end.
 #[tokio::test]
-async fn tui_scoped_models_cycle_through_the_session_scope() {
+async fn tui_model_cycle_walks_the_available_catalog() {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -2901,20 +2967,16 @@ async fn tui_scoped_models_cycle_through_the_session_scope() {
     // No scripted engine: the real startup chain resolves the session's model
     // (the scripted engine answers none and the cycle would refuse to switch).
     options.script_path = None;
-    options.models = Some(vec![
-        "test-provider/mock-1".to_string(),
-        "test-provider/mock-3".to_string(),
-    ]);
     let key = |code: KeyCode, modifiers: KeyModifiers| {
         pa_tui::interactive::HeadlessStep::Key(crossterm::event::KeyEvent::new(code, modifiers))
     };
     let plan = pa_tui::interactive::HeadlessPlan {
         steps: vec![
             pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 30_000 },
-            // alt+m cycles forward: mock-1 -> mock-3 (unscoped would show mock-2).
+            // alt+m cycles forward: mock-1 -> mock-2.
             key(KeyCode::Char('m'), KeyModifiers::ALT),
             pa_tui::interactive::HeadlessStep::WaitRender {
-                needle: "Model: test-provider/mock-3".to_string(),
+                needle: "Model: test-provider/mock-2".to_string(),
                 timeout_ms: 30_000,
             },
             key(KeyCode::Char('m'), KeyModifiers::SHIFT | KeyModifiers::ALT),
@@ -2931,16 +2993,12 @@ async fn tui_scoped_models_cycle_through_the_session_scope() {
         .expect("interactive run");
     let rendered = outcome.frames.join("\n");
     assert!(
-        rendered.contains("Model: test-provider/mock-3"),
-        "alt+m cycled forward through the scope:\n{rendered}"
-    );
-    assert!(
-        !rendered.contains("Model: test-provider/mock-2"),
-        "the unscoped catalog order never surfaced:\n{rendered}"
+        rendered.contains("Model: test-provider/mock-2"),
+        "alt+m cycled forward through the catalog:\n{rendered}"
     );
     assert!(
         rendered.contains("Model: test-provider/mock-1"),
-        "shift+alt+m cycled backward through the scope:\n{rendered}"
+        "shift+alt+m cycled backward through the catalog:\n{rendered}"
     );
     drop(supervisor);
 }
@@ -2952,7 +3010,6 @@ fn base_options(
     session_dir: &Path,
 ) -> pa_tui::interactive::InteractiveOptions {
     pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.to_path_buf(),
         session_dir: Some(session_dir.to_path_buf()),
@@ -3527,7 +3584,6 @@ async fn tui_prompt_stash_round_trips_across_in_place_switch() {
     .await;
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         provider_auth: None,
         traces: None,
         update_commands: None,
@@ -3660,7 +3716,6 @@ async fn tui_prompt_stash_survives_the_agents_view_handoff() {
     let prompt_stash: std::sync::Arc<std::sync::Mutex<pa_tui::prompt_stash::PromptStashStore>> =
         std::sync::Arc::default();
     let make_options = || pa_tui::interactive::InteractiveOptions {
-        models: None,
         provider_auth: None,
         traces: None,
         update_commands: None,
@@ -3821,7 +3876,6 @@ async fn tui_prompt_stash_restores_a_pasted_image_with_the_draft() {
     .await;
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         provider_auth: None,
         traces: None,
         update_commands: None,
@@ -3946,7 +4000,6 @@ async fn tui_ctrl_s_stashes_and_restores_the_prompt_draft() {
     .await;
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         provider_auth: None,
         traces: None,
         update_commands: None,
@@ -4105,7 +4158,6 @@ async fn tui_ctrl_s_stash_keeps_a_held_draft_and_reports_the_empty_editor() {
     .await;
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         provider_auth: None,
         traces: None,
         update_commands: None,
@@ -4249,7 +4301,6 @@ async fn tui_ctrl_s_stash_is_remappable_via_keybindings_json() {
     .await;
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         provider_auth: None,
         traces: None,
         update_commands: None,
@@ -4394,7 +4445,6 @@ async fn tui_ctrl_s_during_queue_browse_stashes_the_draft_and_keeps_the_parked_m
     .await;
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         provider_auth: None,
         traces: None,
         update_commands: None,
@@ -5104,7 +5154,6 @@ async fn tui_two_back_to_back_submits_reach_the_daemon_in_order() {
     std::fs::write(&script_path, script.to_string()).expect("write script");
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -5225,7 +5274,6 @@ async fn tui_submit_outlived_by_switch_stays_silent_on_the_new_session() {
     .await;
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -5338,7 +5386,6 @@ async fn tui_headless_done_with_a_turn_settling_parks_the_closed_input_channel()
     std::fs::write(&script_path, script.to_string()).expect("write script");
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -5457,7 +5504,6 @@ async fn tui_refused_submit_restores_the_draft_after_the_round_trip() {
     });
 
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),
@@ -5580,7 +5626,6 @@ async fn tui_accepted_then_killed_turn_renders_closed_error() {
         client.close();
     });
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir),
@@ -5733,7 +5778,6 @@ async fn assert_close_reason_survives_late_turn_status(reason: &str, explanation
         client.close();
     });
     let options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir),

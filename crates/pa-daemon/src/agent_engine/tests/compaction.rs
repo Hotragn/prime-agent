@@ -12,9 +12,6 @@ const FAUX_REQUEST_BUDGET: u64 = 16_384;
 /// sits halfway between a baseline turn and the baseline plus the big prompt.
 #[test]
 fn threshold_crossing_auto_compacts_with_the_event_pair() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (probe, _probe_dir) = faux_engine_with_settings(
         &serde_json::json!({ "responses": [{"text": "seed reply"}] }),
         1,
@@ -123,9 +120,6 @@ fn threshold_crossing_auto_compacts_with_the_event_pair() {
 /// but the threshold arm follows `session_model`.
 #[test]
 fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
@@ -145,7 +139,7 @@ fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift()
         json!({
             "providers": {
                 "faux": {
-                    "api": "faux",
+                    "api": registration.api,
                     "baseUrl": "http://localhost:0",
                     "apiKey": "sk-faux",
                     "models": [{
@@ -188,22 +182,28 @@ fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift()
         .unwrap();
     };
     let new_engine = || {
-        AgentSessionEngine::new(AgentEngineConfig {
-            cwd: dir.path().to_path_buf(),
-            agent_dir: agent_dir.clone(),
-            provider: None,
-            model: None,
-            api_key: None,
-            thinking: None,
-            session_dir: None,
-            session_file: None,
-            faux_script: None,
-            supervisor_link: None,
-            telemetry_disabled: None,
-            cron_store: None,
-            queued_steering_probe: None,
-        })
-        .unwrap()
+        let engine = std::sync::Arc::new(
+            AgentSessionEngine::new(AgentEngineConfig {
+                cwd: dir.path().to_path_buf(),
+                agent_dir: agent_dir.clone(),
+                provider: None,
+                model: None,
+                api_key: None,
+                thinking: None,
+                session_dir: None,
+                session_file: None,
+                faux_script: None,
+                supervisor_link: None,
+                telemetry_disabled: None,
+                cron_store: None,
+                queued_steering_probe: None,
+            })
+            .unwrap(),
+        );
+        // The worker registers the engine's own arc: the live-auth
+        // resolver upgrades it per provider call.
+        engine.register_arc();
+        engine
     };
     write_settings("faux", "faux-1", 1);
     let probe = new_engine();
@@ -306,28 +306,25 @@ fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift()
 
 #[test]
 fn retire_clears_the_provider_target_for_the_replacement_build() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     let script = json!({ "responses": [{"text": "seed reply"}] });
     let parsed = pa_ai::faux::script::parse_faux_script(&script).expect("faux script parses");
-    let _registration = pa_ai::faux::script::register_faux_provider_from_script(&parsed);
+    let registration = pa_ai::faux::script::register_faux_provider_from_script(&parsed);
     std::fs::write(
         agent_dir.join("models.json"),
         json!({
             "providers": {
                 "faux": {
-                    "api": "faux", "baseUrl": "http://localhost:0", "apiKey": "sk-faux",
+                    "api": registration.api, "baseUrl": "http://localhost:0", "apiKey": "sk-faux",
                     "models": [{
                         "id": "faux-1", "name": "Faux Model",
                         "contextWindow": 128_000, "maxTokens": 16384,
                     }],
                 },
                 "drift": {
-                    "api": "faux", "baseUrl": "http://localhost:0", "apiKey": "sk-drift",
+                    "api": registration.api, "baseUrl": "http://localhost:0", "apiKey": "sk-drift",
                     "models": [{
                         "id": "drift-1", "name": "Drift Model",
                         "contextWindow": 128_000, "maxTokens": 16384,
@@ -350,22 +347,28 @@ fn retire_clears_the_provider_target_for_the_replacement_build() {
         .unwrap();
     };
     let new_engine = || {
-        AgentSessionEngine::new(AgentEngineConfig {
-            cwd: dir.path().to_path_buf(),
-            agent_dir: agent_dir.clone(),
-            provider: None,
-            model: None,
-            api_key: None,
-            thinking: None,
-            session_dir: None,
-            session_file: None,
-            faux_script: None,
-            supervisor_link: None,
-            telemetry_disabled: None,
-            cron_store: None,
-            queued_steering_probe: None,
-        })
-        .unwrap()
+        let engine = std::sync::Arc::new(
+            AgentSessionEngine::new(AgentEngineConfig {
+                cwd: dir.path().to_path_buf(),
+                agent_dir: agent_dir.clone(),
+                provider: None,
+                model: None,
+                api_key: None,
+                thinking: None,
+                session_dir: None,
+                session_file: None,
+                faux_script: None,
+                supervisor_link: None,
+                telemetry_disabled: None,
+                cron_store: None,
+                queued_steering_probe: None,
+            })
+            .unwrap(),
+        );
+        // The worker registers the engine's own arc: the live-auth
+        // resolver upgrades it per provider call.
+        engine.register_arc();
+        engine
     };
     write_settings("faux", "faux-1");
     let engine = new_engine();
@@ -430,9 +433,6 @@ fn mirror_telemetry_properties(
 )]
 fn threshold_compaction_counts_into_the_run_telemetry() {
     let _telemetry = super::telemetry_opt_in();
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (probe, _probe_dir) = faux_engine_with_settings(
         &serde_json::json!({ "responses": [{"text": "seed reply"}] }),
         1,
@@ -492,9 +492,6 @@ fn threshold_compaction_counts_into_the_run_telemetry() {
 )]
 fn requested_compaction_counts_into_the_run_telemetry() {
     let _telemetry = super::telemetry_opt_in();
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // A tiny reserve keeps the threshold arm silent (TS reserve 1 means
     // the context must nearly fill the window).
     let (engine, dir) = faux_engine_with_settings(
@@ -554,9 +551,6 @@ fn requested_compaction_counts_into_the_run_telemetry() {
 )]
 fn manual_wire_compaction_counts_into_the_run_telemetry() {
     let _telemetry = super::telemetry_opt_in();
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (engine, dir) = faux_engine_with_settings(
         &serde_json::json!({
             "responses": [
@@ -658,9 +652,6 @@ fn outcome_row_and_end_event(
 
 #[test]
 fn threshold_skip_records_the_durable_outcome_row() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (probe, _probe_dir) = faux_engine_with_settings(
         &serde_json::json!({ "responses": [{"text": "seed reply"}] }),
         1,
@@ -729,9 +720,6 @@ fn threshold_skip_records_the_durable_outcome_row() {
 
 #[test]
 fn requested_compaction_skip_records_the_durable_outcome_row() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().unwrap();
     let engine = AgentSessionEngine::new(AgentEngineConfig {
         cwd: dir.path().to_path_buf(),
@@ -752,6 +740,10 @@ fn requested_compaction_skip_records_the_durable_outcome_row() {
         queued_steering_probe: None,
     })
     .unwrap();
+    let engine = std::sync::Arc::new(engine);
+    // The worker registers the engine's own arc: the live-auth resolver
+    // upgrades it per provider call.
+    engine.register_arc();
     let mut events: Vec<EngineEvent> = Vec::new();
     admit(&engine, "turn one".to_string(), &mut events);
     // Schedule a requested compaction (the `compact.run` write path):
@@ -782,9 +774,6 @@ fn requested_compaction_skip_records_the_durable_outcome_row() {
 
 #[test]
 fn threshold_compaction_aborted_mid_run_records_the_cancelled_outcome() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (probe, _probe_dir) = faux_engine_with_settings(
         &serde_json::json!({ "responses": [{"text": "seed reply"}] }),
         1,
@@ -827,22 +816,7 @@ fn threshold_compaction_aborted_mid_run_records_the_cancelled_outcome() {
         "the seed turn stays below the headroom"
     );
 
-    let events: std::sync::Arc<std::sync::Mutex<Vec<EngineEvent>>> = Arc::default();
-    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let admission = admit_parked(
-        &engine,
-        big_prompt,
-        std::sync::Arc::clone(&events),
-        std::sync::Arc::clone(&started),
-    );
-    wait_for_compaction_start(&started);
-    engine.abort_auto_compaction();
-    admission.join().expect("the aborted admission settles");
-
-    let events = events
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let events = admit_aborting_at_compaction_start(&engine, big_prompt);
     assert_cancelled_end_event(&events, "threshold", "Compaction cancelled");
     assert!(outcome_row_in_entries(&engine));
     assert!(outcome_row_in_live_context(&engine));
@@ -860,9 +834,6 @@ fn threshold_compaction_aborted_mid_run_records_the_cancelled_outcome() {
 
 #[test]
 fn requested_compaction_aborted_mid_run_records_the_cancelled_outcome() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // A tiny reserve keeps the threshold check silent while the
     // 10-token keep-recent budget leaves the turns summarizable.
     let (engine, _engine_dir) = faux_engine_with_settings(
@@ -886,21 +857,11 @@ fn requested_compaction_aborted_mid_run_records_the_cancelled_outcome() {
             .block_on(async { core.turn_boundary.schedule_compaction(None).await });
     }
 
-    let events: std::sync::Arc<std::sync::Mutex<Vec<EngineEvent>>> = Arc::default();
-    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // A padded second turn keeps the cut's kept tail over the
     // 10-token keep-recent budget, leaving the first turn summarizable.
     let padded_turn_two = format!("turn two {}", "y".repeat(400));
-    let admission = admit_parked(
-        &engine,
-        padded_turn_two,
-        std::sync::Arc::clone(&events),
-        std::sync::Arc::clone(&started),
-    );
-    wait_for_compaction_start(&started);
+    let events = admit_aborting_at_compaction_start(&engine, padded_turn_two);
     let start_reason = events
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find_map(|event| match event {
             EngineEvent::CompactionStart { event } => Some(event["reason"].clone()),
@@ -908,13 +869,6 @@ fn requested_compaction_aborted_mid_run_records_the_cancelled_outcome() {
         })
         .expect("the requested compaction_start event");
     assert_eq!(start_reason, serde_json::json!("requested"));
-    engine.abort_auto_compaction();
-    admission.join().expect("the aborted admission settles");
-
-    let events = events
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
     assert_cancelled_end_event(&events, "requested", "Requested compaction cancelled");
     assert!(outcome_row_in_entries(&engine));
     assert!(outcome_row_in_live_context(&engine));
@@ -939,9 +893,6 @@ fn requested_compaction_aborted_mid_run_records_the_cancelled_outcome() {
 
 #[test]
 fn threshold_below_the_headroom_stays_silent() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().unwrap();
     let engine = AgentSessionEngine::new(AgentEngineConfig {
         cwd: dir.path().to_path_buf(),
@@ -961,6 +912,10 @@ fn threshold_below_the_headroom_stays_silent() {
         queued_steering_probe: None,
     })
     .unwrap();
+    let engine = std::sync::Arc::new(engine);
+    // The worker registers the engine's own arc: the live-auth resolver
+    // upgrades it per provider call.
+    engine.register_arc();
     let mut events: Vec<EngineEvent> = Vec::new();
     engine.run_prompt(
         0,
@@ -1101,9 +1056,6 @@ fn compact_session_command_emits_the_result_on_success() {
 
 #[test]
 fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (engine, _dir) = faux_engine_with_settings(
         &json!({
             "responses": [
@@ -1144,16 +1096,21 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
 
 #[test]
 fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let tool_turn = json!({"content":[{"type":"text","text":"x".repeat(80_000)}, {"type":"toolCall","id":"synthetic-call","name":"synthetic_missing_tool","arguments":{}}]});
+    // Split-turn compaction runs history + turn-prefix summaries concurrently
+    // via `tokio::try_join!(history_call, turn_prefix_call)`. Put the `Ok`
+    // response first and the synthetic error second: `try_join!` always polls
+    // `history_call` first, so an `Ok` first call guarantees `turn_prefix_call`
+    // is always polled too and consumes its queued response deterministically
+    // under any scheduler order (an error-first script can short-circuit before
+    // `turn_prefix_call` pops its response, leaving it for the resumed turn).
     let (engine, _dir) = faux_engine_with_settings(
         &json!({
             "responses": [
                 {"text":"seed reply"}, tool_turn,
+                {"text":"history summary"},
                 {"text":"", "stopReason":"error", "errorMessage":"synthetic summary failure"},
-                {"text":"prefix summary"}, tool_turn,
+                tool_turn,
                 {"text":"task finished"}
             ]
         }),
@@ -1210,27 +1167,174 @@ fn a_not_due_recheck_keeps_threshold_checks_armed() {
         "a committed summary keeps checking"
     );
     assert!(
+        AutoCompactionRun::TooShort.continues_threshold_checks(),
+        "a recoverable TooShort skip keeps checking once history grows"
+    );
+    assert!(
         !AutoCompactionRun::Ran.continues_threshold_checks(),
-        "a failed or skipped summary suppresses the rest of the run"
+        "a failed summary suppresses the rest of the run"
+    );
+}
+
+#[test]
+fn too_short_mid_run_compaction_retries_after_history_grows() {
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tool_turn = || {
+        json!({
+            "content": [
+                {"type":"text", "text":"x".repeat(80_000)},
+                {"type":"toolCall", "id":"synthetic-call", "name":"synthetic_missing_tool", "arguments":{}}
+            ]
+        })
+    };
+    let (engine, dir) = faux_engine_with_settings(
+        &json!({
+            "responses": [
+                {"text":"seed reply"},
+                tool_turn(),
+                tool_turn(),
+                {"text":"history summary"},
+                {"text":"prefix summary"},
+                {"text":"task finished"},
+                {"text":"follow-up history summary"},
+                {"text":"follow-up prefix summary"}
+            ]
+        }),
+        128_000 - FAUX_REQUEST_BUDGET - 20_000,
+    );
+    std::fs::write(
+        dir.path().join("agent/settings.json"),
+        json!({"compaction": {
+            "enabled": true,
+            "reserveTokens": 128_000 - FAUX_REQUEST_BUDGET - 20_000,
+            "keepRecentTokens": 30_000
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut events = Vec::new();
+    admit(&engine, "seed".into(), &mut events);
+    events.clear();
+    admit(&engine, "continue task".into(), &mut events);
+
+    let too_short_message =
+        "Auto-compaction skipped: Session is too short to compact — try again once it grows";
+    let (skip_index, _) = outcome_row_and_end_event(
+        &events,
+        "threshold",
+        "skipped",
+        too_short_message,
+        "warning",
+    );
+    let compaction_starts: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            matches!(event, EngineEvent::CompactionStart { event } if event["reason"] == "threshold")
+                .then_some(index)
+        })
+        .collect();
+    assert_eq!(
+        compaction_starts.len(),
+        3,
+        "first TooShort retries after tool growth, then final assistant growth checks at settle"
+    );
+    assert!(skip_index > compaction_starts[0] && skip_index < compaction_starts[1]);
+    let assistant_indices: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            matches!(event, EngineEvent::AssistantMessage(_)).then_some(index)
+        })
+        .collect();
+    assert_eq!(assistant_indices.len(), 3);
+    assert!(compaction_starts[2] > assistant_indices[2]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::Compaction { event, .. } if event["result"].is_object()))
+            .count(),
+        2,
+        "both post-growth retries commit"
+    );
+    assert_eq!(
+        assistant_texts(&events).last().map(String::as_str),
+        Some("task finished")
+    );
+}
+
+#[test]
+fn too_short_skip_does_not_retry_when_history_is_unchanged() {
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (engine, dir) = faux_engine_with_settings(
+        &json!({
+            "responses": [
+                {"text":"seed reply"},
+                {"text":"x".repeat(80_000)}
+            ]
+        }),
+        128_000 - FAUX_REQUEST_BUDGET - 20_000,
+    );
+    std::fs::write(
+        dir.path().join("agent/settings.json"),
+        json!({"compaction": {
+            "enabled": true,
+            "reserveTokens": 128_000 - FAUX_REQUEST_BUDGET - 20_000,
+            "keepRecentTokens": 30_000
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut events = Vec::new();
+    admit(&engine, "seed".into(), &mut events);
+    events.clear();
+    admit(&engine, "one oversized turn".into(), &mut events);
+
+    let starts_after_turn = events
+        .iter()
+        .filter(|event| matches!(event, EngineEvent::CompactionStart { .. }))
+        .count();
+    assert_eq!(starts_after_turn, 1, "first settle attempt skips TooShort");
+
+    // Re-running run_auto_compaction without any transcript growth must be a silent no-op.
+    let mut recheck_events = Vec::new();
+    let recheck = engine.run_auto_compaction(&mut |event| {
+        recheck_events.push(event);
+        true
+    });
+    assert_eq!(recheck, crate::auto_compaction::AutoCompactionRun::NotDue);
+    assert!(
+        recheck_events.is_empty(),
+        "unchanged history must not re-emit compaction events"
     );
 }
 
 #[test]
 fn low_custom_percentage_compacts_real_history_once_and_then_makes_progress() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (engine, dir) = faux_engine_with_settings(
         &serde_json::json!({
             "responses": vec![serde_json::json!({"text": "short response"}); 80],
         }),
         16_384,
     );
+    // The faux provider's conversation-scoped prompt cache reports a rewritten
+    // prompt as both input and cache-write tokens, so the first turn after a
+    // compaction reads about twice the retained history. Keep that doubled
+    // reading below the 50_001 retention floor (10_000 + 2 * 20_000 + 1): the
+    // reserve buys headroom over the prompt/tool overhead, which grows with
+    // the checkout path (the skill locations are absolute) and with the
+    // bundled skill inventory the system prompt carries.
     std::fs::write(
         dir.path().join("agent/settings.json"),
         serde_json::json!({"compaction": {
             "enabled": true, "thresholdPercent": 5,
-            "reserveTokens": 16_384, "keepRecentTokens": 20_000
+            "reserveTokens": 20_000, "keepRecentTokens": 10_000
         }})
         .to_string(),
     )
@@ -1296,14 +1400,14 @@ fn low_custom_percentage_compacts_real_history_once_and_then_makes_progress() {
     let mut settings =
         pa_core::settings::SettingsManager::create(dir.path(), dir.path().join("agent"));
     settings.set_compaction_threshold_percent(75.0).unwrap();
-    let mirror = engine.autonomous_boundary.lock().unwrap().clone().unwrap();
+    let mirror = engine.live_handles().unwrap().autonomous_boundary.clone();
     let session = mirror.session.upgrade().unwrap();
     assert_eq!(
         session.session.compaction_settings(),
         pa_core::session_engine::compaction::CompactionSettings {
             threshold_percent: 75.0,
-            reserve_tokens: 16_384,
-            keep_recent_tokens: 20_000,
+            reserve_tokens: 20_000,
+            keep_recent_tokens: 10_000,
             ..Default::default()
         }
     );

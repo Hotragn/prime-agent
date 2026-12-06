@@ -13,7 +13,6 @@ use serde_json::{json, Value};
 use crate::lease::canonical_session_path;
 use crate::rlm_ledger::RlmLedgerEdge;
 use crate::session_store::read_session_info;
-use crate::session_usage::SessionUsageSummary;
 use crate::supervisor::Supervisor;
 
 impl Supervisor {
@@ -24,8 +23,13 @@ impl Supervisor {
         if roots.is_empty() {
             return;
         }
-        let (edges, parent_by_child) = match self.live_edges_and_parents().await {
-            Ok(view) => view,
+        // The same ledger instance the family walk read, so its replay
+        // cache carries deletions that land during this seed.
+        let Ok(ledger) = self.rlm_spawn_ledger_for(None).await else {
+            return;
+        };
+        let edges = match ledger.family_edges(roots) {
+            Ok(edges) => edges,
             Err(error) => {
                 self.log_line(&format!(
                     "Could not seed the agent roster from the spawn ledger: {error:#}"
@@ -33,19 +37,18 @@ impl Supervisor {
                 return;
             }
         };
+        let parent_by_child: HashMap<PathBuf, PathBuf> = edges
+            .iter()
+            .map(|edge| (PathBuf::from(&edge.child), PathBuf::from(&edge.parent)))
+            .collect();
         // Roots re-snapshot after the ledger awaits: a root that
         // stopped mid-read must not receive seeded rows.
         let roots = self.roster_seed_roots().await;
-        // The same ledger instance the edge snapshot read, so its
-        // replay cache carries deletions that land during this seed.
-        let Ok(ledger) = self.rlm_spawn_ledger_for(None).await else {
-            return;
-        };
         let mut changed = Vec::new();
         let mut retry = Vec::new();
         for edge in &edges {
-            let parent = canonical_session_path(Path::new(&edge.parent));
-            if !family_descends_from(&parent_by_child, &parent, &roots) {
+            let parent = Path::new(&edge.parent);
+            if !family_descends_from(&parent_by_child, parent, &roots) {
                 continue;
             }
             let candidate = SeededRosterEntry::edge_only(edge);
@@ -65,7 +68,7 @@ impl Supervisor {
             // revalidated: a stopped root or a tombstoned edge must
             // not receive rows.
             if !ledger.edge_is_live(&edge.child_id, &edge.child)
-                || !family_descends_from(&parent_by_child, &parent, &self.roster_seed_roots().await)
+                || !family_descends_from(&parent_by_child, parent, &self.roster_seed_roots().await)
             {
                 continue;
             }
@@ -108,12 +111,11 @@ impl Supervisor {
         // takes (and is awaited before its snapshot) or it spawns after
         // the take (and its pushes land after the response - either way
         // the push cannot overtake the snapshot answer). The hydration
-        // and the deleted-descendant fold stay DETACHED inside the
-        // task: the tracked work is the lightweight seed (the ledger
-        // walk and the edge-only row writes), never the serial
-        // transcript reads or the ledger-wide bucket fold - a subscribe
-        // must not block on either (that would reintroduce the
-        // large-session open latency this PR removes).
+        // stays DETACHED inside the task: the tracked work is the
+        // lightweight seed (the ledger walk and the edge-only row
+        // writes), never the serial transcript reads - a subscribe must
+        // not block on them (that would reintroduce the large-session
+        // open latency).
         if let Ok(mut pending) = self.pending_registration_seeds.lock() {
             // Self-pruning: no one retained handle per registration.
             pending.retain(|handle| !handle.is_finished());
@@ -125,95 +127,9 @@ impl Supervisor {
                     // The bounded background hydration reads each row's transcript once.
                     drop(supervisor.spawn_seeded_hydration(seeded));
                 }
-                // The newly resident root's family bills its deleted
-                // descendants, detached like the hydration: the fold
-                // reads the whole ledger and may cold-scan legacy
-                // transcripts, so it never rides the subscribe
-                // barrier. Its push applies on top of the snapshot, and
-                // the fold ticket orders it against concurrent folds.
-                drop(tokio::spawn(async move {
-                    let refreshed = supervisor.refresh_deleted_descendant_usage().await;
-                    supervisor.push_roster_update(refreshed, Vec::new());
-                }));
             });
             pending.push(handle);
         }
-    }
-
-    /// The default ledger's live edges and their canonical child->parent
-    /// map, shared by every seed and passivation walk.
-    pub(crate) async fn live_edges_and_parents(
-        self: &Arc<Self>,
-    ) -> anyhow::Result<(Vec<RlmLedgerEdge>, HashMap<PathBuf, PathBuf>)> {
-        let ledger = self.rlm_spawn_ledger_for(None).await?;
-        let edges = ledger.live_edges()?;
-        let parent_by_child = edges
-            .iter()
-            .map(|edge| {
-                (
-                    canonical_session_path(Path::new(&edge.child)),
-                    canonical_session_path(Path::new(&edge.parent)),
-                )
-            })
-            .collect();
-        Ok((edges, parent_by_child))
-    }
-
-    /// The deleted-descendant bucket (the spawn ledger's fold keyed by
-    /// canonical parent session path) with the fold's ticket, computed
-    /// off the async runtime: the fold reads the ledger, stats
-    /// tombstoned paths, and may cold-scan a legacy child's transcript
-    /// once. The ticket is taken under the roster lock BEFORE the ledger
-    /// is read (the folds run on independent tasks, so an older read can
-    /// otherwise finish after a newer apply). `None` is the degrade (a
-    /// failed fold is logged) - the roster keeps its last bucket instead
-    /// of billing a broken read as zero.
-    pub(crate) async fn deleted_descendant_usage_bucket(
-        self: &Arc<Self>,
-    ) -> Option<(u64, HashMap<String, SessionUsageSummary>)> {
-        let ticket = self.roster.lock().unwrap().begin_bucket_fold();
-        let bucket = match self.rlm_spawn_ledger_for(None).await {
-            Ok(ledger) => {
-                tokio::task::spawn_blocking(move || ledger.deleted_descendant_usage_by_parent())
-                    .await
-                    .unwrap_or_else(|error| Err(anyhow::anyhow!(error)))
-            }
-            Err(error) => Err(error),
-        };
-        match bucket {
-            Ok(bucket) => Some((ticket, bucket)),
-            Err(error) => {
-                self.log_line(&format!(
-                    "Could not refresh deleted-descendant usage: {error:#}"
-                ));
-                None
-            }
-        }
-    }
-
-    /// Recompute the deleted-descendant bucket and rewrite the roster
-    /// rows whose attached value changed, returning them for the
-    /// caller's push. The bucket changes only at ledger events and when
-    /// a root appears, so this runs at exactly those: a registration
-    /// seed (create, resume, and supervisor-restart re-registration),
-    /// a stop passivation (the RLM delete's tombstone landed before the
-    /// stop, and the later capture amendment yields the same value),
-    /// a stopped-child delete (the idle-passivated child's tombstone -
-    /// no stop runs for it, so the delete settles the row itself), and
-    /// a saved-session delete. The worker-process delete arm and
-    /// the forwarded-owner arm stay uncovered by design: the TUI never
-    /// sends those forms, and their tombstones are picked up at the
-    /// next registration or stop.
-    pub(crate) async fn refresh_deleted_descendant_usage(
-        self: &Arc<Self>,
-    ) -> Vec<AgentRosterEntry> {
-        let Some((ticket, bucket)) = self.deleted_descendant_usage_bucket().await else {
-            return Vec::new();
-        };
-        self.roster
-            .lock()
-            .unwrap()
-            .set_deleted_descendant_usage(ticket, bucket)
     }
 
     /// The seeded candidate's roster row when already present (TS
@@ -233,18 +149,17 @@ impl Supervisor {
         self: &Arc<Self>,
         root: &Path,
     ) -> Vec<AgentRosterEntry> {
-        let roots: HashSet<PathBuf> = HashSet::from([canonical_session_path(root)]);
-        let (edges, parent_by_child) = match self.live_edges_and_parents().await {
-            Ok(view) => view,
+        let Ok(ledger) = self.rlm_spawn_ledger_for(None).await else {
+            return Vec::new();
+        };
+        let edges = match ledger.family_edges([root.to_path_buf()]) {
+            Ok(edges) => edges,
             Err(error) => {
                 self.log_line(&format!(
                     "Could not seed the agent roster from the spawn ledger: {error:#}"
                 ));
                 return Vec::new();
             }
-        };
-        let Ok(ledger) = self.rlm_spawn_ledger_for(None).await else {
-            return Vec::new();
         };
         // The root's residency is revalidated after the awaits: a dead
         // root must not receive ghost family rows (the walk holds no
@@ -256,17 +171,11 @@ impl Supervisor {
         {
             return Vec::new();
         }
-        // The family walk outside the roster lock: neither the descent
-        // check nor the ledger read may block every roster operation.
         let candidates: Vec<&RlmLedgerEdge> = edges
             .iter()
-            .filter(|edge| {
-                let parent = canonical_session_path(Path::new(&edge.parent));
-                family_descends_from(&parent_by_child, &parent, &roots)
-                    // The edge snapshot predates this pass: a child deleted in
-                    // that window never seeds.
-                    && ledger.edge_is_live(&edge.child_id, &edge.child)
-            })
+            // The edge snapshot predates this pass: a child deleted in
+            // that window never seeds.
+            .filter(|edge| ledger.edge_is_live(&edge.child_id, &edge.child))
             .collect();
         let mut changed = Vec::new();
         let mut retry = Vec::new();
@@ -386,7 +295,7 @@ impl SeededRosterEntry {
             .parent()
             .map(|dir| dir.to_string_lossy().to_string())
             .unwrap_or_default();
-        let summary = json!({
+        let mut summary = json!({
             "id": persisted_session_id,
             "lifecycle": "live",
             "activity": "idle",
@@ -404,6 +313,11 @@ impl SeededRosterEntry {
             "parentSessionPath": edge.parent,
             "rlmChildId": edge.child_id,
         });
+        // The worker summary's flag (the agents view hides decision
+        // children), carried before any worker wakes.
+        if edge.decision_child {
+            summary["decisionChild"] = json!(true);
+        }
         Self {
             agent_id: roster_agent_id_for_summary(&summary),
             child_file: canonical_session_path(child).to_string_lossy().to_string(),
@@ -450,11 +364,6 @@ async fn hydrate_summary_display(summary: &mut Value, file: PathBuf) -> bool {
         if let Some(level) = &info.thinking_level {
             object.insert("thinkingLevel".to_string(), json!(level));
         }
-        // The own-usage summary rides the seeded row (the rollup must
-        // not bill a passive child as zero).
-        if let Some(usage) = &info.usage {
-            object.insert("usage".to_string(), json!(usage));
-        }
     }
     true
 }
@@ -498,6 +407,9 @@ pub(crate) mod tests {
             name: name.to_string(),
             deleted: None,
             deleted_usage: None,
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         }
     }
 
@@ -604,16 +516,20 @@ pub(crate) mod tests {
             child.canonicalize().unwrap().to_string_lossy().to_string()
         );
 
-        // An unreadable child file: dirname fallback plus seededCwd.
-        let missing = SeededRosterEntry::edge_only(&edge(
+        assert!(candidate.summary.get("decisionChild").is_none());
+
+        // An unreadable child file: dirname fallback plus seededCwd; a
+        // decision edge seeds the flag the agents view hides the row by.
+        let mut decision_edge = edge(
             "sub-x",
             "/live/root.jsonl",
             "/artifacts/gone/sub-x.jsonl",
             2,
             "w",
-        ))
-        .hydrate()
-        .await;
+        );
+        decision_edge.decision_child = true;
+        let missing = SeededRosterEntry::edge_only(&decision_edge).hydrate().await;
+        assert_eq!(missing.summary["decisionChild"], true);
         assert!(missing.seeded_cwd);
         assert_eq!(missing.summary["cwd"], "/artifacts/gone");
         assert_eq!(missing.summary["sessionId"], "sub-x");
@@ -624,7 +540,10 @@ pub(crate) mod tests {
     /// A temp supervisor home: agent dir, sessions dir, a root
     /// transcript, and a child transcript carrying the durable display rows.
     pub(crate) async fn roster_fixture() -> (PathBuf, Arc<Supervisor>, PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pa-roster-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("pa-roster-{}", uuid::Uuid::new_v4()));
         let agent_dir = dir.join("agent");
         let sessions_dir = agent_dir.join("sessions");
         std::fs::create_dir_all(&sessions_dir).unwrap();
@@ -669,6 +588,9 @@ pub(crate) mod tests {
                 child: child.to_string_lossy().to_string(),
                 depth: 1,
                 name: "lane".to_string(),
+                factory: None,
+                decision_child: false,
+                refine_child: false,
             })
             .expect("append spawn");
     }
@@ -973,6 +895,9 @@ pub(crate) mod tests {
                     name: "w9".to_string(),
                     deleted: None,
                     deleted_usage: None,
+                    factory: None,
+                    decision_child: false,
+                    refine_child: false,
                 },
             );
             roster.write_seeded(candidate.summary, candidate.seeded_cwd)

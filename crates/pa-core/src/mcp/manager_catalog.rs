@@ -62,7 +62,11 @@ impl McpManager {
         let remote = self.remote_source.as_ref().and_then(|source| source());
         let catalog_available = remote.is_some();
         let remote_entries = remote.map(|catalog| catalog.entries);
-        let records = self.connection_store.lock().unwrap().records();
+        let records = {
+            let mut store = self.connection_store.lock().unwrap();
+            store.load();
+            store.records()
+        };
         self.service_catalog =
             resolve_mcp_service_catalog(&sources, remote_entries.as_deref(), &records);
         self.catalog_available = catalog_available;
@@ -440,6 +444,8 @@ fn http_config(url: &str, uses_oauth: bool) -> McpServerConfig {
         call_timeout_ms: None,
         client_id: None,
         callback_port: None,
+        client_secret: None,
+        scopes: None,
     }
 }
 
@@ -457,6 +463,8 @@ fn disabled_config(config: McpServerConfig) -> McpServerConfig {
             call_timeout_ms: None,
             client_id: None,
             callback_port: None,
+            client_secret: None,
+            scopes: None,
         },
         other @ McpServerConfig::Stdio { .. } => other,
     }
@@ -606,11 +614,9 @@ pub async fn remove_mcp_connection(
     server: &str,
 ) -> Result<bool, String> {
     let provider_id = format!("mcp:{server}");
-    let credential_removed = {
-        let mut auth = handles.auth_storage.lock().await;
-        auth.remove(&provider_id);
-        auth.drain_errors().is_empty()
-    };
+    let mut auth = handles.auth_storage.lock().await;
+    auth.remove(&provider_id);
+    let credential_removed = auth.drain_errors().is_empty();
     let mut store = handles.store.lock().unwrap();
     store
         .remove(server)

@@ -7,6 +7,7 @@ members = [
     "crates/pa-models",
     "crates/pa-agent",
     "crates/pa-core",
+    "crates/pa-factory",
     "crates/pa-daemon",
     "crates/pa-tui",
     "crates/pa-cli",
@@ -20,7 +21,7 @@ members = [
 crossterm = { path = "vendor/crossterm" }
 
 [workspace.package]
-version = "0.10.0"
+version = "0.10.7"
 edition = "2021"
 license = "MIT"
 
@@ -31,18 +32,22 @@ serde = { version = "1", features = ["derive"] }
 # model the TS daemon and session files byte-emit. Without it the Map is a
 # BTreeMap and every Value-built frame re-sorts its keys alphabetically,
 # diverging from the TS byte stream (e.g. compaction `details` order).
-serde_json = { version = "1", features = ["preserve_order"] }
+# raw_value: pa-daemon needs it, so release builds already have it. Listing
+# it here gives every crate the same serde_json features, so
+# `cargo test -p pa-core` and `cargo test -p pa-daemon` share one build.
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tracing = { version = "0.1", features = ["attributes"] }
 pa-telemetry = { path = "crates/pa-telemetry" }
+pa-factory = { path = "crates/pa-factory" }
 pa-types = { path = "crates/pa-types" }
 pa-ai = { path = "crates/pa-ai" }
 pa-agent = { path = "crates/pa-agent" }
 thiserror = "2"
 futures = "0.3"
-toml = "0.9"
+toml = "1"
 # Dev-only; the default fork/timeout features are unused.
 proptest = { version = "1.11", default-features = false, features = ["std"] }
 
@@ -117,6 +122,17 @@ unnecessary_join = "warn"
 unnecessary_literal_bound = "warn"
 unnecessary_semicolon = "warn"
 used_underscore_binding = "warn"
+
+# Dev and test builds (the test profile inherits dev) keep file:line in
+# backtraces for workspace code and skip debuginfo for dependencies. Full
+# debuginfo made incremental test rebuilds mostly link time and target/
+# several times larger. For a debugger session with locals and types in
+# workspace code, build with CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 # Shipping posture, pinned (Kevin, Option C): thin LTO plus 4 codegen
 # units for cross-crate inlining in the hot render path. Builds emit line

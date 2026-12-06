@@ -47,6 +47,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "get_connection_state"
         | "get_messages"
         | "get_rlm_children"
+        | "get_semantic_edges"
         | "get_session_stats"
         | "get_context_tree"
         | "get_commands"
@@ -63,7 +64,6 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "release_session_input_pause"
         | "set_model"
         | "cycle_model"
-        | "set_scoped_models"
         | "set_thinking_level"
         | "set_service_tier"
         | "cycle_thinking_level"
@@ -77,6 +77,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "abort_compaction"
         | "abort_branch_summary"
         | "abort_retry"
+        | "retire_continuations"
         | "execute_bash_and_wait"
         | "reload"
         | "new_session"
@@ -123,11 +124,16 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "wait_for_idle",
     "list_kernel_bash",
     "tail_kernel_bash",
+    "list_persistent_shells",
+    "tail_persistent_shell",
+    "search_session_content",
     "get_session_header",
     "get_state",
     "get_connection_state",
     "get_messages",
+    "get_session_messages",
     "get_rlm_children",
+    "get_semantic_edges",
     "get_session_stats",
     "get_context_tree",
     "get_commands",

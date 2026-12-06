@@ -10,6 +10,7 @@ use pa_types::ai::{Usage, UsageCost};
 use pa_types::JsNumber;
 use serde::{Deserialize, Serialize};
 
+pub(crate) use pa_core::session::billed_row::{billed_line, BilledRow, ScanUsage};
 use pa_core::session_engine::compaction_exec::{add_assistant_usage, subtract_assistant_usage};
 
 /// The token/cost summary the rows publish: `inputTokens` folds cache reads
@@ -95,63 +96,6 @@ impl<'de> Deserialize<'de> for AssistantUsageById {
             map.set(&id, Usage::from(usage));
         }
         Ok(map)
-    }
-}
-
-/// The scan-side wire shape of a usage block. Persisted files carry
-/// partial objects (`{input, output, totalTokens}` without
-/// `cacheRead`/`cacheWrite`/`cost`), and TS `JSON.parse` never rejects
-/// one — the fold keeps the row and every field it does not find
-/// defaults to zero, instead of dropping the message (its count, model,
-/// and search text) with the block.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ScanUsage {
-    #[serde(default)]
-    input: u64,
-    #[serde(default)]
-    output: u64,
-    #[serde(default)]
-    cache_read: u64,
-    #[serde(default)]
-    cache_write: u64,
-    #[serde(default)]
-    total_tokens: u64,
-    #[serde(default)]
-    cost: ScanUsageCost,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ScanUsageCost {
-    #[serde(default)]
-    input: JsNumber,
-    #[serde(default)]
-    output: JsNumber,
-    #[serde(default)]
-    cache_read: JsNumber,
-    #[serde(default)]
-    cache_write: JsNumber,
-    #[serde(default)]
-    total: JsNumber,
-}
-
-impl From<ScanUsage> for Usage {
-    fn from(scan: ScanUsage) -> Usage {
-        Usage {
-            input: scan.input,
-            output: scan.output,
-            cache_read: scan.cache_read,
-            cache_write: scan.cache_write,
-            total_tokens: scan.total_tokens,
-            cost: UsageCost {
-                input: scan.cost.input,
-                output: scan.cost.output,
-                cache_read: scan.cost.cache_read,
-                cache_write: scan.cost.cache_write,
-                total: scan.cost.total,
-            },
-        }
     }
 }
 
@@ -261,7 +205,8 @@ pub struct UsageScan {
     attributed_child_usage: Usage,
     attributed_child_ids: std::collections::HashSet<String>,
     #[serde(with = "usage_bits")]
-    summarization_usage: Usage,
+    billed_row_usage: Usage,
+    billed_rows: u64,
 }
 
 impl UsageScan {
@@ -305,11 +250,19 @@ impl UsageScan {
         }
     }
 
-    /// A `compaction` or `branch_summary` entry's own usage (the summarization's billed block).
-    pub(crate) fn fold_summarization(&mut self, usage: Option<Usage>) {
-        if let Some(usage) = usage {
-            add_assistant_usage(&mut self.summarization_usage, &usage);
+    /// A [`BilledRow`]'s usage: a model call made outside the agent loop.
+    pub(crate) fn fold_billed_row(&mut self, row: Option<BilledRow>) {
+        if let Some(row) = row {
+            add_assistant_usage(&mut self.billed_row_usage, &row.usage);
+            self.billed_rows += 1;
         }
+    }
+
+    /// How many rows carry usage (distinct assistant rows plus billed rows):
+    /// the count the session's usage-ledger shard holds once it is complete.
+    #[must_use]
+    pub fn usage_rows(&self) -> u64 {
+        self.assistant_usage_by_id.len() as u64 + self.billed_rows
     }
 
     /// The totals behind [`summary`](Self::summary): `own` subtracts the attributed child spend,
@@ -320,7 +273,7 @@ impl UsageScan {
         for (_, usage) in &self.assistant_usage_by_id.entries {
             add_assistant_usage(&mut total, usage);
         }
-        add_assistant_usage(&mut total, &self.summarization_usage);
+        add_assistant_usage(&mut total, &self.billed_row_usage);
         let mut own = total;
         subtract_assistant_usage(&mut own, &self.attributed_child_usage);
         SessionUsageTotals { own, total }
@@ -334,6 +287,11 @@ impl UsageScan {
     }
 }
 
+/// [`billed_fields`](pa_core::session::billed_row::billed_fields) over an in-memory store entry.
+pub(crate) fn billed_store_row(entry: &crate::session_store::SessionEntry) -> Option<BilledRow> {
+    pa_core::session::billed_row::billed_fields(&entry.type_, &entry.fields)
+}
+
 /// The standalone scanner's minimal entry parse: only the usage fold's fields.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -344,8 +302,6 @@ struct ScanEntry {
     id: String,
     #[serde(default)]
     message: Option<ScanMessage>,
-    #[serde(default)]
-    usage: Option<ScanUsage>,
     #[serde(default)]
     target_id: Option<String>,
     #[serde(default)]
@@ -364,8 +320,26 @@ struct ScanMessage {
 }
 
 impl ScanEntry {
-    /// Fold this parsed entry into a scan (the same fold the listing scan drives).
-    fn fold_into(&self, scan: &mut UsageScan) {
+    /// The usage this row bills when it is a usage row: an assistant message
+    /// with a usage block, or a [`BilledRow`] (the rows
+    /// [`UsageScan::usage_rows`] counts).
+    fn usage_row(&self, billed: Option<&BilledRow>) -> Option<Usage> {
+        match self.type_.as_str() {
+            "message" => {
+                let message = self.message.as_ref()?;
+                if message.role.as_deref() != Some("assistant") {
+                    return None;
+                }
+                message.usage.map(Usage::from)
+            }
+            "child_usage_attributed" => None,
+            _ => billed.map(|row| row.usage),
+        }
+    }
+
+    /// Fold this parsed entry into a scan (the same fold the listing scan
+    /// drives); `billed` is the entry's [`BilledRow`], if any.
+    fn fold_into(&self, scan: &mut UsageScan, billed: Option<BilledRow>) {
         match self.type_.as_str() {
             "message" => {
                 let (role, usage) = self.message.as_ref().map_or((None, None), |message| {
@@ -379,18 +353,15 @@ impl ScanEntry {
                 self.child_usage.map(Usage::from),
                 self.aggregate_usage.map(Usage::from),
             ),
-            "compaction" | "branch_summary" => {
-                scan.fold_summarization(self.usage.map(Usage::from));
-            }
-            _ => {}
+            _ => scan.fold_billed_row(billed),
         }
     }
 }
 
-/// Whole-file scan over every parsable line; invalid lines contribute nothing.
-fn scan_file(path: &Path) -> Option<UsageScan> {
+/// Every parsable line of a transcript in file order, with the line's
+/// [`BilledRow`]; invalid lines are skipped. `None` when the file cannot be read.
+fn each_scan_entry(path: &Path, mut visit: impl FnMut(ScanEntry, Option<BilledRow>)) -> Option<()> {
     let file = fs::File::open(path).ok()?;
-    let mut scan = UsageScan::default();
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     loop {
@@ -405,24 +376,72 @@ fn scan_file(path: &Path) -> Option<UsageScan> {
         let Ok(entry) = serde_json::from_str::<ScanEntry>(trimmed) else {
             continue;
         };
-        entry.fold_into(&mut scan);
+        let billed = billed_line(&entry.type_, trimmed);
+        visit(entry, billed);
     }
+    Some(())
+}
+
+/// Whole-file scan over every parsable line; invalid lines contribute nothing.
+fn scan_file(path: &Path) -> Option<UsageScan> {
+    let mut scan = UsageScan::default();
+    each_scan_entry(path, |entry, billed| entry.fold_into(&mut scan, billed))?;
     Some(scan)
 }
 
-/// Whole-file own usage (the saved-row summary) for the one-off readers
-/// outside the resumable scan: the saved-delete capture
-/// (`saved_session_commands`), which reads the file once while it is
-/// still alive. The listing surfaces, the worker's live row, and the
-/// spawn ledger's tombstone fallback (`rlm_ledger`) all read the
-/// resumable `session_store::read_session_info` instead.
+/// Every usage row of a transcript as `(entry id, own usage)`, in file
+/// order: the rows the usage ledger records for the session. An older
+/// build's `child_usage_attributed` row nets out of its target the way
+/// [`UsageScan`] does (the target bills the latest aggregate minus the
+/// attributed child spend), so a rewrite that persisted the folded
+/// aggregate never bills the children's spend twice.
+#[must_use]
+pub fn read_usage_rows(path: &Path) -> Option<Vec<(String, Usage)>> {
+    let mut rows: Vec<(String, Usage)> = Vec::new();
+    let mut child_spend: Vec<Usage> = Vec::new();
+    let mut assistant_rows: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut attribution_ids = std::collections::HashSet::new();
+    each_scan_entry(path, |entry, billed| {
+        if entry.type_ == "child_usage_attributed" {
+            let (Some(&at), Some(child), Some(aggregate)) = (
+                entry
+                    .target_id
+                    .as_deref()
+                    .and_then(|target| assistant_rows.get(target)),
+                entry.child_usage,
+                entry.aggregate_usage,
+            ) else {
+                return;
+            };
+            rows[at].1 = aggregate.into();
+            if entry.id.is_empty() || attribution_ids.insert(entry.id) {
+                add_assistant_usage(&mut child_spend[at], &child.into());
+            }
+            return;
+        }
+        if let Some(usage) = entry.usage_row(billed.as_ref()) {
+            if entry.type_ == "message" {
+                assistant_rows.insert(entry.id.clone(), rows.len());
+            }
+            rows.push((entry.id, usage));
+            child_spend.push(Usage::default());
+        }
+    })?;
+    for ((_, usage), child) in rows.iter_mut().zip(&child_spend) {
+        subtract_assistant_usage(usage, child);
+    }
+    Some(rows)
+}
+
+/// Whole-file own usage from one full scan (the listing surfaces read the
+/// resumable `session_store::read_session_info` instead).
 #[must_use]
 pub fn read_own_usage_summary(path: &Path) -> Option<SessionUsageSummary> {
     scan_file(path).and_then(|scan| scan.summary())
 }
 
-/// Whole-file own + total usage: the deletion capture reads both from the
-/// child's frozen file (own row + the parent's attribution spend).
+/// Whole-file own + total usage from one full scan.
 #[must_use]
 pub fn read_session_usage(path: &Path) -> Option<SessionUsageTotals> {
     scan_file(path).map(|scan| scan.totals())
@@ -443,9 +462,23 @@ pub(crate) fn own_usage_summary_of(
         };
         parsed.type_.clone_from(&entry.type_);
         parsed.id.clone_from(&entry.id);
-        parsed.fold_into(&mut scan);
+        parsed.fold_into(&mut scan, billed_store_row(entry));
     }
     scan.summary()
+}
+
+/// The usage one in-memory store row bills (the selection
+/// [`read_usage_rows`] makes), with the row's [`BilledRow`].
+pub(crate) fn store_usage_row(
+    entry: &crate::session_store::SessionEntry,
+) -> Option<(Usage, Option<BilledRow>)> {
+    // `type` lives on the envelope (`#[serde(flatten)] fields` keeps only
+    // the rest); the usage-bearing fields deserialize borrowed.
+    let mut parsed = ScanEntry::deserialize(&entry.fields).ok()?;
+    parsed.type_.clone_from(&entry.type_);
+    let billed = billed_store_row(entry);
+    let usage = parsed.usage_row(billed.as_ref())?;
+    Some((usage, billed))
 }
 
 #[cfg(test)]
@@ -466,7 +499,8 @@ mod tests {
         let mut scan = UsageScan::default();
         for line in lines {
             let entry: ScanEntry = serde_json::from_value(line.clone()).unwrap();
-            entry.fold_into(&mut scan);
+            let billed = billed_line(&entry.type_, &line.to_string());
+            entry.fold_into(&mut scan, billed);
         }
         scan.summary()
     }
@@ -500,7 +534,7 @@ mod tests {
         for row in [&assistant, &first] {
             serde_json::from_value::<ScanEntry>(row.clone())
                 .unwrap()
-                .fold_into(&mut full);
+                .fold_into(&mut full, None);
         }
         let mut resumed: UsageScan =
             serde_json::from_slice(&serde_json::to_vec(&full).unwrap()).unwrap();
@@ -508,7 +542,7 @@ mod tests {
             for row in [&second, &repeated] {
                 serde_json::from_value::<ScanEntry>(row.clone())
                     .unwrap()
-                    .fold_into(scan);
+                    .fold_into(scan, None);
             }
             assert_eq!(
                 scan.totals(),
@@ -543,7 +577,7 @@ mod tests {
         ] {
             serde_json::from_value::<ScanEntry>(row)
                 .unwrap()
-                .fold_into(&mut scan);
+                .fold_into(&mut scan, None);
         }
         assert_eq!(
             scan.totals(),
@@ -624,7 +658,16 @@ mod tests {
     }
 
     #[test]
-    fn summarization_usage_is_added() {
+    fn billed_row_usage_is_added() {
+        let model_usage_row = |custom_type: &str, total_tokens: u64, cost: f64| {
+            json!({
+                "type": "custom", "id": "r", "customType": custom_type,
+                "data": { "source": "refine_review", "provider": "p", "modelId": "m",
+                          "usage": { "input": 30, "output": 3, "cacheRead": 0, "cacheWrite": 0,
+                                     "totalTokens": total_tokens,
+                                     "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": cost } } }
+            })
+        };
         let summary = scan_summary(&[
             message(
                 "a",
@@ -646,15 +689,18 @@ mod tests {
                            "totalTokens": 55,
                            "cost": { "input": 0.0, "output": 0.1, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.1 } }
             }),
+            model_usage_row("model_usage", 33, 0.05),
+            // Another custom row's data bills nothing, whatever it holds.
+            model_usage_row("goal_state", 33, 9.0),
         ]);
-        // 100 + 200 + 5 + 50 input tokens; 10 + 20 + 5 output. The cost sums
-        // in the fold's order: the summarization blocks accumulate first.
+        // 100 + 200 + 5 + 50 + 30 input tokens; 10 + 20 + 5 + 3 output. The
+        // cost sums in the fold's order: the billed rows accumulate first.
         assert_eq!(
             summary,
             Some(SessionUsageSummary {
-                input_tokens: 355,
-                output_tokens: 35,
-                cost: 1.0 + (0.3 + 0.1)
+                input_tokens: 385,
+                output_tokens: 38,
+                cost: 1.0 + (0.3 + 0.1 + 0.05)
             })
         );
     }
@@ -760,6 +806,29 @@ mod tests {
                 cost: 0.0
             })
         );
+    }
+
+    /// The ledger import nets an older build's attribution out of its target
+    /// whether the target row still holds its own call or a rewrite already
+    /// persisted the folded aggregate.
+    #[test]
+    fn read_usage_rows_nets_attributed_child_spend_out_of_the_target() {
+        let dir = std::env::temp_dir().join(format!("session-usage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let attributed = attribution("a", usage(30, 3, 0.3), usage(130, 13, 1.3));
+        for (name, row) in [
+            ("raw", usage(100, 10, 1.0)),
+            ("rewritten", usage(130, 13, 1.3)),
+        ] {
+            let path = dir.join(format!("{name}.jsonl"));
+            let assistant = message("a", "assistant", &serde_json::to_value(row).unwrap());
+            std::fs::write(&path, format!("{assistant}\n{attributed}\n")).unwrap();
+            let rows = read_usage_rows(&path).unwrap();
+            assert_eq!(rows.len(), 1, "{name}");
+            assert_eq!((rows[0].1.input, rows[0].1.output), (100, 10), "{name}");
+            assert!((rows[0].1.cost.total.as_f64() - 1.0).abs() < 1e-9, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

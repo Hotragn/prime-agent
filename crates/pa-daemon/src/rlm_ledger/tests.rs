@@ -1,7 +1,6 @@
 //! The RLM ledger test battery: grammar, replay, tombstone, seed, display,
 //! and usage-bucket families.
 use super::*;
-use crate::session_usage::SessionUsageSummary;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pa-ledger-{name}-{}", uuid::Uuid::new_v4()));
@@ -90,6 +89,9 @@ fn spawn_rename_delete_replay_in_order() {
             child: child.to_string_lossy().into(),
             depth: 1,
             name: "worker".into(),
+            factory: None,
+            decision_child: true,
+            refine_child: false,
         })
         .unwrap();
     ledger
@@ -99,6 +101,10 @@ fn spawn_rename_delete_replay_in_order() {
     assert_eq!(edges.len(), 1);
     assert_eq!(edges[0].name, "renamed");
     assert_eq!(edges[0].depth, 1);
+    assert!(
+        edges[0].decision_child,
+        "the edge round-trips the decision flag"
+    );
     assert_eq!(ledger.live_edges().unwrap().len(), 1);
     ledger
         .append_delete(
@@ -131,6 +137,9 @@ fn edge_is_live_reflects_tombstones_and_files() {
             child: child_path.clone(),
             depth: 1,
             name: "w".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     assert!(ledger.edge_is_live("sub-1", &child_path));
@@ -155,6 +164,9 @@ fn edge_is_live_reflects_tombstones_and_files() {
             child: other_path,
             depth: 1,
             name: "w2".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     ledger
@@ -195,6 +207,9 @@ fn edge_is_live_revalidates_paths_without_a_ledger_append() {
                 child: path.to_string_lossy().into_owned(),
                 depth: 1,
                 name: "child".into(),
+                factory: None,
+                decision_child: false,
+                refine_child: false,
             })
             .unwrap();
     }
@@ -258,6 +273,9 @@ fn a_respawned_child_id_on_a_new_path_is_live_and_the_old_one_is_not() {
                 child: child.to_string_lossy().into_owned(),
                 depth: 1,
                 name: name.into(),
+                factory: None,
+                decision_child: false,
+                refine_child: false,
             })
             .unwrap();
     };
@@ -288,12 +306,47 @@ fn dead_child_or_parent_drops_from_live_edges() {
             child: child.to_string_lossy().into(),
             depth: 1,
             name: "w".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     assert_eq!(ledger.live_edges().unwrap().len(), 1);
     fs::remove_file(&child).unwrap();
     assert!(ledger.live_edges().unwrap().is_empty());
     assert_eq!(ledger.edges(false).unwrap().len(), 1);
+}
+
+/// A refine child's edge reaches the spend tree but no edge listing: it
+/// never lists, reseeds, revives, or joins a stop's family walk.
+#[test]
+fn a_refine_edge_folds_into_the_spawn_tree_but_never_lists() {
+    let dir = temp_dir("refine");
+    let ledger = ledger_for(&dir);
+    let parent = dir.join("p.jsonl");
+    let child = dir.join("c.jsonl");
+    fs::write(&parent, "{}").unwrap();
+    fs::write(&child, "{}").unwrap();
+    ledger
+        .append_spawn(&RlmSpawnInput {
+            child_id: "sub-r".into(),
+            parent: parent.to_string_lossy().into(),
+            child: child.to_string_lossy().into(),
+            depth: 1,
+            name: "refine".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: true,
+        })
+        .unwrap();
+    assert!(ledger.edges(true).unwrap().is_empty());
+    assert!(ledger.live_edges().unwrap().is_empty());
+    assert!(ledger.live_edges_of_parent(&parent).unwrap().is_empty());
+    assert!(ledger.family_edges([parent]).unwrap().is_empty());
+    assert_eq!(
+        ledger.spawn_tree().unwrap().children("p"),
+        ["c".to_string()]
+    );
 }
 
 /// A recorded edge path whose file moved resolves through its durable session id, and the returned
@@ -325,6 +378,9 @@ fn moved_edge_paths_resolve_through_the_session_id() {
             child: recorded_child.into(),
             depth: 1,
             name: "w".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
 
@@ -380,6 +436,9 @@ fn the_artifact_index_updates_after_a_new_partition() {
                 child: child.into(),
                 depth: 1,
                 name: "w".into(),
+                factory: None,
+                decision_child: false,
+                refine_child: false,
             })
             .unwrap();
     };
@@ -439,6 +498,9 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
             child: "/gone-root/sess-a.jsonl".into(),
             depth: 1,
             name: "a".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     ledger
@@ -448,6 +510,9 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
             child: resident_child.to_string_lossy().into(),
             depth: 1,
             name: "b".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     let deleted_child = sessions_dir.join("sess-d.jsonl");
@@ -459,6 +524,9 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
             child: deleted_child.to_string_lossy().into(),
             depth: 1,
             name: "d".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     ledger
@@ -476,6 +544,9 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
                 child: format!("/gone-root/sess-f{n}-child.jsonl"),
                 depth: 1,
                 name: format!("f{n}"),
+                factory: None,
+                decision_child: false,
+                refine_child: false,
             })
             .unwrap();
     }
@@ -517,14 +588,15 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
 }
 
 #[test]
-fn a_dead_endpoint_under_an_archived_parent_resolves_without_a_tree_walk() {
+fn a_parent_left_in_the_archive_dir_is_a_dead_endpoint_walked_once() {
     let agent_dir = temp_dir("archive-dead");
     let sessions_dir = agent_dir.join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
     let ledger = ledger_over(&agent_dir, &sessions_dir);
     let child = sessions_dir.join("sess-c.jsonl");
     fs::write(&child, "{}").unwrap();
-    let archived = crate::session_archive::archive_dir(&agent_dir)
+    let archived = agent_dir
+        .join("sessions-archive")
         .join(crate::session_store::session_file_name("sess-p"));
     fs::create_dir_all(archived.parent().unwrap()).unwrap();
     fs::write(&archived, "{}").unwrap();
@@ -535,21 +607,15 @@ fn a_dead_endpoint_under_an_archived_parent_resolves_without_a_tree_walk() {
             child: child.to_string_lossy().into(),
             depth: 1,
             name: "w".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
-    assert!(
-        ledger.live_edges().unwrap().is_empty(),
-        "an archived parent is a dead endpoint"
-    );
-    assert!(
-        ledger
-            .replay_cached()
-            .unwrap()
-            .artifact_index
-            .get()
-            .is_none(),
-        "the archive stat answers without the artifacts walk"
-    );
+    let scans = replay::ARTIFACT_SCANS.with(std::cell::Cell::get);
+    assert_eq!(ledger.live_edges().unwrap(), Vec::new());
+    assert_eq!(ledger.live_edges().unwrap(), Vec::new());
+    assert_eq!(replay::ARTIFACT_SCANS.with(std::cell::Cell::get), scans + 1);
 }
 
 /// A parent that moved (recorded path gone, same stem under the sessions
@@ -575,6 +641,9 @@ fn live_edges_of_parent_follows_a_moved_parent() {
             child: child.to_string_lossy().into(),
             depth: 1,
             name: "w".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     let edges = ledger.live_edges_of_parent(&live_parent).unwrap();
@@ -602,6 +671,9 @@ fn live_edges_of_parent_follows_a_moved_parent() {
             child: sessions_dir.join("sess-c2.jsonl").to_string_lossy().into(),
             depth: 1,
             name: "w2".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     let edges = ledger.live_edges_of_parent(&elsewhere).unwrap();
@@ -626,6 +698,9 @@ fn duplicate_child_path_and_bad_spawn_inputs_fail_but_bad_lines_skip() {
             child: child.to_string_lossy().into(),
             depth: 1,
             name: "w".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     let duplicate = ledger.append_spawn(&RlmSpawnInput {
@@ -634,6 +709,9 @@ fn duplicate_child_path_and_bad_spawn_inputs_fail_but_bad_lines_skip() {
         child: child.to_string_lossy().into(),
         depth: 1,
         name: "w".into(),
+        factory: None,
+        decision_child: false,
+        refine_child: false,
     });
     assert!(duplicate.is_err());
     let depth_zero = ledger.append_spawn(&RlmSpawnInput {
@@ -642,6 +720,9 @@ fn duplicate_child_path_and_bad_spawn_inputs_fail_but_bad_lines_skip() {
         child: child.to_string_lossy().into(),
         depth: 0,
         name: "w".into(),
+        factory: None,
+        decision_child: false,
+        refine_child: false,
     });
     assert!(depth_zero.is_err());
     // A torn tail or bad line costs that record only; later appends still land.
@@ -656,6 +737,9 @@ fn duplicate_child_path_and_bad_spawn_inputs_fail_but_bad_lines_skip() {
             child: dir.join("c4.jsonl").to_string_lossy().into(),
             depth: 1,
             name: "w".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     let edges = ledger.edges(false).unwrap();
@@ -787,675 +871,6 @@ fn display_entry_file_is_owner_only() {
     }
 }
 
-fn usage_summary(cost: f64) -> crate::session_usage::SessionUsageSummary {
-    crate::session_usage::SessionUsageSummary {
-        input_tokens: 1_000,
-        output_tokens: 100,
-        cost,
-    }
-}
-
-/// One assistant row with billable usage (the scan's only foldable row shape).
-fn assistant_usage_row(id: &str, cost: f64) -> String {
-    serde_json::json!({
-        "type": "message",
-        "id": id,
-        "message": {
-            "role": "assistant",
-            "usage": {
-                "input": 1_000,
-                "output": 100,
-                "cacheRead": 0,
-                "cacheWrite": 0,
-                "totalTokens": 1_100,
-                "cost": { "input": cost, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": cost }
-            }
-        }
-    })
-    .to_string()
-}
-
-/// The deletion amendment's snapshot rides the delete record, merges into the same tombstoned edge,
-/// and survives an idempotent re-tombstone until a fresh capture replaces it.
-#[test]
-fn delete_amendment_carries_the_usage_snapshot() {
-    let dir = temp_dir("amendment");
-    let ledger = ledger_for(&dir);
-    let parent = dir.join("parent.jsonl");
-    let child = dir.join("child.jsonl");
-    fs::write(&parent, "{}").unwrap();
-    fs::write(&child, "{}").unwrap();
-    ledger
-        .append_spawn(&RlmSpawnInput {
-            child_id: "sub-1".into(),
-            parent: parent.to_string_lossy().into(),
-            child: child.to_string_lossy().into(),
-            depth: 1,
-            name: "w".into(),
-        })
-        .unwrap();
-    ledger
-        .append_delete(
-            "sub-1",
-            &child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-        )
-        .unwrap();
-    // No capture yet: the tombstone predates the settlement barrier.
-    assert_eq!(
-        ledger.edges(true).unwrap()[0].deleted_usage,
-        None,
-        "a bare tombstone carries no snapshot"
-    );
-    ledger
-        .append_delete_with_usage(
-            "sub-1",
-            &child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-            &usage_summary(0.40),
-        )
-        .unwrap();
-    let edges = ledger.edges(true).unwrap();
-    assert_eq!(edges.len(), 1, "the amendment merges into the one edge");
-    assert_eq!(edges[0].deleted, Some(RlmLedgerDeleteReason::User));
-    assert_eq!(edges[0].deleted_usage, Some(usage_summary(0.40)));
-    ledger
-        .append_delete(
-            "sub-1",
-            &child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-        )
-        .unwrap();
-    assert_eq!(
-        ledger.edges(true).unwrap()[0].deleted_usage,
-        Some(usage_summary(0.40)),
-        "the snapshot is sticky across re-tombstones"
-    );
-    ledger
-        .append_delete_with_usage(
-            "sub-1",
-            &child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-            &usage_summary(0.45),
-        )
-        .unwrap();
-    assert_eq!(
-        ledger.edges(true).unwrap()[0].deleted_usage,
-        Some(usage_summary(0.45))
-    );
-}
-
-/// The writer never records what the reader refuses: a negative or NaN
-/// usage cost rides as absent (a bare delete record), so the ledger stays readable.
-#[test]
-fn append_delete_with_usage_sanitizes_a_rejectable_cost() {
-    let dir = temp_dir("usage-neg");
-    let ledger = ledger_for(&dir);
-    let parent = dir.join("parent.jsonl");
-    let child = dir.join("child.jsonl");
-    fs::write(&parent, "{}").unwrap();
-    fs::write(&child, "{}").unwrap();
-    ledger
-        .append_spawn(&RlmSpawnInput {
-            child_id: "neg".into(),
-            parent: parent.to_string_lossy().into(),
-            child: child.to_string_lossy().into(),
-            depth: 1,
-            name: "w".into(),
-        })
-        .unwrap();
-    for bad_cost in [-0.40, -0.0, f64::NAN, f64::INFINITY] {
-        ledger
-            .append_delete_with_usage(
-                "neg",
-                &child.to_string_lossy(),
-                RlmLedgerDeleteReason::User,
-                &usage_summary(bad_cost),
-            )
-            .unwrap();
-        let edges = ledger.edges(true).expect("the ledger must stay readable");
-        assert_eq!(
-            edges[0].deleted_usage, None,
-            "a cost the reader would reject rides as absent ({bad_cost})",
-        );
-    }
-    ledger
-        .append_delete_with_usage(
-            "neg",
-            &child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-            &usage_summary(0.40),
-        )
-        .unwrap();
-    assert_eq!(
-        ledger.edges(true).unwrap()[0].deleted_usage,
-        Some(usage_summary(0.40))
-    );
-}
-
-#[test]
-fn tombstone_child_path_with_usage_snapshots_every_edge() {
-    let dir = temp_dir("path-usage");
-    let ledger = ledger_for(&dir);
-    let parent = dir.join("parent.jsonl");
-    let child = dir.join("child.jsonl");
-    fs::write(&parent, "{}").unwrap();
-    fs::write(&child, "{}").unwrap();
-    for child_id in ["sub-1", "sub-2"] {
-        ledger
-            .append_spawn(&RlmSpawnInput {
-                child_id: child_id.into(),
-                parent: parent.to_string_lossy().into(),
-                child: child.to_string_lossy().into(),
-                depth: 1,
-                name: "w".into(),
-            })
-            .unwrap();
-        ledger
-            .append_delete(
-                child_id,
-                &child.to_string_lossy(),
-                RlmLedgerDeleteReason::User,
-            )
-            .unwrap();
-    }
-    let edges = ledger
-        .tombstone_child_path_with_usage(
-            &child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-            Some(&usage_summary(0.30)),
-        )
-        .unwrap();
-    assert_eq!(edges.len(), 2);
-    for edge in ledger.edges(true).unwrap() {
-        assert_eq!(edge.deleted_usage, Some(usage_summary(0.30)));
-    }
-}
-
-/// The deleted-descendant bucket: the numeric fixture (own $0 + deleted
-/// child $0.40 + its deleted grandchild $0.10 => the parent's bucket
-/// $0.50). The snapshots are OWN-ONLY: one carrying the child's
-/// aggregate would double count the grandchild.
-#[test]
-fn bucket_folds_own_snapshots_post_order_without_double_counting() {
-    let dir = temp_dir("bucket-fixture");
-    let ledger = ledger_for(&dir);
-    let sessions = dir.join("sessions");
-    fs::create_dir_all(&sessions).unwrap();
-    let parent = sessions.join("p.jsonl");
-    let child_1 = sessions.join("c1.jsonl");
-    let grandchild_1 = sessions.join("gc1.jsonl");
-    let child_2 = sessions.join("c2.jsonl");
-    let grandchild_2 = sessions.join("gc2.jsonl");
-    for (path, cost) in [
-        (&parent, 0.0),
-        (&child_1, 0.40),
-        (&grandchild_1, 0.10),
-        (&child_2, 0.20),
-        (&grandchild_2, 0.30),
-    ] {
-        fs::write(path, assistant_usage_row("m1", cost)).unwrap();
-    }
-    let spawn = |child_id: &str, parent: &Path, child: &Path, depth: u32| {
-        ledger
-            .append_spawn(&RlmSpawnInput {
-                child_id: child_id.into(),
-                parent: parent.to_string_lossy().into(),
-                child: child.to_string_lossy().into(),
-                depth,
-                name: "w".into(),
-            })
-            .unwrap();
-    };
-    spawn("c1", &parent, &child_1, 1);
-    spawn("gc1", &child_1, &grandchild_1, 2);
-    spawn("c2", &parent, &child_2, 1);
-    spawn("gc2", &child_2, &grandchild_2, 2);
-    // The deleted child's own spend is 0.40 even though its file also
-    // carries the deleted grandchild's attribution (total 0.50): the
-    // capture reads own, never the aggregate.
-    ledger
-        .append_delete_with_usage(
-            "c1",
-            &child_1.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-            &usage_summary(0.40),
-        )
-        .unwrap();
-    ledger
-        .append_delete_with_usage(
-            "gc1",
-            &grandchild_1.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-            &usage_summary(0.10),
-        )
-        .unwrap();
-    // The tombstoned children's transcripts are gone (a transcript
-    // directly in the sessions dir keeps its catalog row and the bucket
-    // skips it).
-    fs::remove_file(&child_1).unwrap();
-    fs::remove_file(&grandchild_1).unwrap();
-    let bucket = ledger.deleted_descendant_usage_by_parent().unwrap();
-    let parent_key = crate::lease::canonical_session_path(&parent)
-        .to_string_lossy()
-        .to_string();
-    let child_key = crate::lease::canonical_session_path(&child_1)
-        .to_string_lossy()
-        .to_string();
-    let deleted = bucket
-        .get(&parent_key)
-        .expect("the parent bills its deleted descendants");
-    assert!(
-        (deleted.cost - 0.50).abs() < 1e-9,
-        "own 0.40 + deleted grandchild 0.10 = 0.50, got {}",
-        deleted.cost
-    );
-    // TS `usageByParent` also keys the tombstoned intermediate parent:
-    // inert, no row exists there to consume it.
-    assert!(
-        (bucket.get(&child_key).map_or(0.0, |d| d.cost) - 0.10).abs() < 1e-9,
-        "the tombstoned intermediate keeps its inert TS key"
-    );
-    assert_eq!(bucket.len(), 2, "live descendants contribute no bucket");
-    // The regression pin: a snapshot carrying the child's aggregate
-    // (0.50 instead of own 0.40) double counts the grandchild.
-    let mut ledger_lines: Vec<String> = fs::read_to_string(ledger.ledger_path())
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let amend = ledger_lines
-        .iter()
-        .position(|line| line.contains("\"childId\":\"c1\"") && line.contains("\"usage\""))
-        .expect("the c1 amendment");
-    ledger_lines[amend] = ledger_lines[amend].replace("\"cost\":0.4}", "\"cost\":0.5}");
-    fs::write(ledger.ledger_path(), ledger_lines.join("\n") + "\n").unwrap();
-    let bucket = ledger.deleted_descendant_usage_by_parent().unwrap();
-    let over_billed = bucket.get(&parent_key).unwrap().cost;
-    assert!(
-        (over_billed - 0.60).abs() < 1e-9,
-        "an aggregate snapshot double counts the deleted grandchild: {over_billed}"
-    );
-}
-
-/// Legacy tombstones (pre-capture): a live transcript rides its own row
-/// (billing both would double the spend); once it is gone the documented historical gap bills zero.
-#[test]
-fn bucket_legacy_tombstones_fall_back_then_gap_to_zero() {
-    let dir = temp_dir("bucket-legacy");
-    let ledger = ledger_for(&dir);
-    let sessions = dir.join("sessions");
-    fs::create_dir_all(&sessions).unwrap();
-    let parent = sessions.join("p.jsonl");
-    let child = sessions.join("c.jsonl");
-    fs::write(&parent, "{}").unwrap();
-    fs::write(&child, assistant_usage_row("m1", 0.25)).unwrap();
-    ledger
-        .append_spawn(&RlmSpawnInput {
-            child_id: "sub-1".into(),
-            parent: parent.to_string_lossy().into(),
-            child: child.to_string_lossy().into(),
-            depth: 1,
-            name: "w".into(),
-        })
-        .unwrap();
-    ledger
-        .append_delete(
-            "sub-1",
-            &child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-        )
-        .unwrap();
-    let parent_key = crate::lease::canonical_session_path(&parent)
-        .to_string_lossy()
-        .to_string();
-    // A tombstoned transcript directly in the sessions dir keeps its
-    // catalog row (the rollup sums the row AND the parent bucket, so
-    // billing both would double the spend): the bucket skips it,
-    // legacy tombstone or not.
-    let bucket = ledger.deleted_descendant_usage_by_parent().unwrap();
-    assert!(
-        !bucket.contains_key(&parent_key),
-        "a live transcript rides its own row, not the bucket"
-    );
-    // The transcript goes (a saved-session delete, a cleanup): no
-    // snapshot, no file, no spend — the gap is zero, not invented.
-    fs::remove_file(&child).unwrap();
-    let bucket = ledger.deleted_descendant_usage_by_parent().unwrap();
-    assert!(
-        !bucket.contains_key(&parent_key),
-        "the historical gap bills nothing"
-    );
-}
-
-/// A tombstoned child whose transcript lives under session-artifacts
-/// (every real RLM child: the flat catalog scans only the sessions dir,
-/// so no archived row bills it) has no catalog row: the bucket bills its
-/// captured snapshot, and a legacy tombstone that predates the capture
-/// falls back to the transcript's own-usage fold. A transcript directly
-/// in the sessions dir keeps its catalog row and stays skipped (the
-/// flat-dir tests above pin that half).
-#[test]
-fn bucket_bills_tombstoned_children_without_catalog_rows() {
-    let dir = temp_dir("bucket-no-row");
-    let ledger = ledger_for(&dir);
-    let sessions = dir.join("sessions");
-    fs::create_dir_all(&sessions).unwrap();
-    let parent = sessions.join("p.jsonl");
-    fs::write(&parent, "{}").unwrap();
-    // The real RLM child locations: under the agent dir's
-    // session-artifacts tree, one per child id.
-    let snapshot_child = dir
-        .join("session-artifacts")
-        .join("p")
-        .join("sub-1")
-        .join("sub-1.jsonl");
-    let legacy_child = dir
-        .join("session-artifacts")
-        .join("p")
-        .join("sub-2")
-        .join("sub-2.jsonl");
-    for child in [&snapshot_child, &legacy_child] {
-        fs::create_dir_all(child.parent().unwrap()).unwrap();
-    }
-    fs::write(&snapshot_child, assistant_usage_row("m1", 0.30)).unwrap();
-    // The legacy child's transcript predates the capture: its own fold
-    // is the only record of its spend. Its rows carry the persisted
-    // shape - the top-level timestamp every real entry has, which the
-    // resumable scan's fold reads.
-    let mut legacy = String::from(
-        "{\"type\":\"session\",\"version\":3,\"id\":\"sub-2\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n",
-    );
-    legacy.push_str(
-        &serde_json::json!({
-            "type": "message",
-            "id": "m1",
-            "timestamp": "2024-01-01T00:00:01.000Z",
-            "message": {
-                "role": "assistant",
-                "content": [{ "type": "text", "text": "work complete" }],
-                "stopReason": "stop",
-                "timestamp": 1000,
-                "usage": {
-                    "input": 1_000,
-                    "output": 100,
-                    "cacheRead": 0,
-                    "cacheWrite": 0,
-                    "totalTokens": 1_100,
-                    "cost": { "input": 0.0, "output": 0.25, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.25 }
-                }
-            }
-        })
-        .to_string(),
-    );
-    legacy.push('\n');
-    fs::write(&legacy_child, legacy).unwrap();
-    let spawn = |child_id: &str, child: &Path| {
-        ledger
-            .append_spawn(&RlmSpawnInput {
-                child_id: child_id.into(),
-                parent: parent.to_string_lossy().into(),
-                child: child.to_string_lossy().into(),
-                depth: 1,
-                name: "w".into(),
-            })
-            .unwrap();
-    };
-    spawn("sub-1", &snapshot_child);
-    spawn("sub-2", &legacy_child);
-    // The captured delete, and the legacy (snapshot-less) delete.
-    ledger
-        .append_delete_with_usage(
-            "sub-1",
-            &snapshot_child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-            &usage_summary(0.30),
-        )
-        .unwrap();
-    ledger
-        .append_delete(
-            "sub-2",
-            &legacy_child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-        )
-        .unwrap();
-    let bucket = ledger.deleted_descendant_usage_by_parent().unwrap();
-    let parent_key = crate::lease::canonical_session_path(&parent)
-        .to_string_lossy()
-        .to_string();
-    assert_eq!(
-        bucket,
-        HashMap::from([(
-            parent_key,
-            SessionUsageSummary {
-                input_tokens: 2_000,
-                output_tokens: 200,
-                cost: 0.55,
-            },
-        )]),
-        "the captured snapshot 0.30 + the legacy transcript's own fold 0.25; only the parent bills"
-    );
-}
-
-/// A raced ledger claims each tombstoned path once (first writer wins):
-/// one child path billed to two parents would double the spend.
-#[test]
-fn bucket_claims_each_tombstoned_path_once() {
-    let dir = temp_dir("bucket-claim");
-    let sessions = dir.join("sessions");
-    fs::create_dir_all(&sessions).unwrap();
-    let parent_a = sessions.join("pa.jsonl");
-    let parent_b = sessions.join("pb.jsonl");
-    let child = sessions.join("c.jsonl");
-    for path in [&parent_a, &parent_b] {
-        fs::write(path, "{}").unwrap();
-    }
-    fs::write(&child, assistant_usage_row("m1", 0.15)).unwrap();
-    // A corrupt raced ledger: two edges for one child path under two
-    // parents, both tombstoned. Hand-written records — the append API
-    // refuses the live duplicate path.
-    let lines = [
-        json!({
-            "v": 1, "op": "spawn", "at": "2026-01-01T00:00:00Z",
-            "childId": "x1", "parent": parent_a.to_string_lossy(),
-            "child": child.to_string_lossy(), "depth": 1, "name": "w",
-        }),
-        json!({
-            "v": 1, "op": "delete", "at": "2026-01-01T00:00:01Z",
-            "childId": "x1", "child": child.to_string_lossy(), "reason": "user",
-            // The captured snapshot rides the tombstone: a claim with
-            // real spend is observable in the bucket, so the
-            // first-writer-wins claim pins the parent by VALUE.
-            "usage": {"inputTokens": 1000, "outputTokens": 100, "cost": 0.15},
-        }),
-        json!({
-            "v": 1, "op": "spawn", "at": "2026-01-01T00:00:02Z",
-            "childId": "x2", "parent": parent_b.to_string_lossy(),
-            "child": child.to_string_lossy(), "depth": 1, "name": "w",
-        }),
-        json!({
-            "v": 1, "op": "delete", "at": "2026-01-01T00:00:03Z",
-            "childId": "x2", "child": child.to_string_lossy(), "reason": "user",
-        }),
-    ];
-    let body = lines.iter().fold(String::new(), |mut body, line| {
-        use std::fmt::Write;
-        writeln!(body, "{line}").expect("write to String");
-        body
-    });
-    let path = rlm_ledger_path(&dir, &sessions);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, body).unwrap();
-    let ledger = ledger_for(&dir);
-    // The raced child's transcript is gone (the bucket is for files
-    // that died — a live file rides its own row).
-    fs::remove_file(&child).unwrap();
-    let bucket = ledger.deleted_descendant_usage_by_parent().unwrap();
-    let key_a = crate::lease::canonical_session_path(&parent_a)
-        .to_string_lossy()
-        .to_string();
-    let key_b = crate::lease::canonical_session_path(&parent_b)
-        .to_string_lossy()
-        .to_string();
-    assert!(
-        bucket.contains_key(&key_a),
-        "the first tombstone claims the path"
-    );
-    let claimed = &bucket[&key_a];
-    assert_eq!(claimed.input_tokens, 1000);
-    assert_eq!(claimed.output_tokens, 100);
-    assert!((claimed.cost - 0.15).abs() < 1e-9);
-    assert!(
-        !bucket.contains_key(&key_b),
-        "the second parent never bills the same path"
-    );
-}
-
-/// A recreated path is live: its old tombstone never bills spend that
-/// the new live child's own row carries.
-#[test]
-fn bucket_skips_recreated_live_paths() {
-    let dir = temp_dir("bucket-live");
-    let ledger = ledger_for(&dir);
-    let sessions = dir.join("sessions");
-    fs::create_dir_all(&sessions).unwrap();
-    let parent = sessions.join("p.jsonl");
-    let child = sessions.join("c.jsonl");
-    fs::write(&parent, "{}").unwrap();
-    fs::write(&child, "{}").unwrap();
-    ledger
-        .append_spawn(&RlmSpawnInput {
-            child_id: "old".into(),
-            parent: parent.to_string_lossy().into(),
-            child: child.to_string_lossy().into(),
-            depth: 1,
-            name: "w".into(),
-        })
-        .unwrap();
-    ledger
-        .append_delete_with_usage(
-            "old",
-            &child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-            &usage_summary(0.20),
-        )
-        .unwrap();
-    ledger
-        .append_spawn(&RlmSpawnInput {
-            child_id: "new".into(),
-            parent: parent.to_string_lossy().into(),
-            child: child.to_string_lossy().into(),
-            depth: 1,
-            name: "w2".into(),
-        })
-        .unwrap();
-    let bucket = ledger.deleted_descendant_usage_by_parent().unwrap();
-    assert!(bucket.is_empty(), "a live path never bills the bucket");
-}
-
-#[test]
-fn the_bucket_updates_after_an_append_on_the_same_ledger() {
-    let dir = temp_dir("bucket-append");
-    let ledger = ledger_for(&dir);
-    let sessions = dir.join("sessions");
-    fs::create_dir_all(&sessions).unwrap();
-    let parent = sessions.join("p.jsonl");
-    let child_1 = sessions.join("c1.jsonl");
-    let child_2 = sessions.join("c2.jsonl");
-    fs::write(&parent, "{}").unwrap();
-    fs::write(&child_1, "{}").unwrap();
-    fs::write(&child_2, "{}").unwrap();
-    let parent_key = crate::lease::canonical_session_path(&parent)
-        .to_string_lossy()
-        .to_string();
-    let spawn_delete = |child_id: &str, child: &Path, cost: f64| {
-        ledger
-            .append_spawn(&RlmSpawnInput {
-                child_id: child_id.into(),
-                parent: parent.to_string_lossy().into(),
-                child: child.to_string_lossy().into(),
-                depth: 1,
-                name: "w".into(),
-            })
-            .unwrap();
-        ledger
-            .append_delete_with_usage(
-                child_id,
-                &child.to_string_lossy(),
-                RlmLedgerDeleteReason::User,
-                &usage_summary(cost),
-            )
-            .unwrap();
-        fs::remove_file(child).unwrap();
-    };
-    spawn_delete("sub-1", &child_1, 0.25);
-    let bucket = ledger.deleted_descendant_usage_by_parent().unwrap();
-    assert_eq!(
-        bucket,
-        HashMap::from([(parent_key.clone(), usage_summary(0.25))]),
-        "the first delete bills: {bucket:?}"
-    );
-    spawn_delete("sub-2", &child_2, 0.50);
-    let bucket = ledger.deleted_descendant_usage_by_parent().unwrap();
-    assert_eq!(
-        bucket,
-        HashMap::from([(
-            parent_key,
-            SessionUsageSummary {
-                input_tokens: 2_000,
-                output_tokens: 200,
-                cost: 0.75,
-            }
-        )]),
-        "the appended delete bills on the same instance: {bucket:?}"
-    );
-}
-
-#[test]
-fn a_restored_tombstoned_child_stops_billing_the_parent_without_an_append() {
-    let dir = temp_dir("bucket-restore");
-    let sessions = dir.join("sessions");
-    fs::create_dir_all(&sessions).unwrap();
-    let parent = sessions.join("parent.jsonl");
-    let child = sessions.join("child.jsonl");
-    fs::write(&parent, "{}").unwrap();
-    fs::write(&child, assistant_usage_row("m1", 0.25)).unwrap();
-    let ledger = ledger_for(&dir);
-    ledger
-        .append_spawn(&RlmSpawnInput {
-            child_id: "sub-child".into(),
-            parent: parent.to_string_lossy().into(),
-            child: child.to_string_lossy().into(),
-            depth: 1,
-            name: "child".into(),
-        })
-        .unwrap();
-    ledger
-        .append_delete_with_usage(
-            "sub-child",
-            &child.to_string_lossy(),
-            RlmLedgerDeleteReason::User,
-            &usage_summary(0.25),
-        )
-        .unwrap();
-    let archive = crate::session_archive::archive_dir(&dir);
-    fs::create_dir_all(&archive).unwrap();
-    let archived = archive.join(crate::session_store::session_file_name("child"));
-    fs::rename(&child, &archived).unwrap();
-    let key = canonical_session_path(&parent)
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(
-        ledger.deleted_descendant_usage_by_parent().unwrap(),
-        HashMap::from([(key, usage_summary(0.25))])
-    );
-    crate::session_archive::restore_session(&archive, &sessions, "child").unwrap();
-    assert_eq!(
-        ledger.deleted_descendant_usage_by_parent().unwrap(),
-        HashMap::new()
-    );
-}
-
 #[test]
 fn the_artifact_index_rechecks_deleted_and_relocated_transcripts_without_an_append() {
     let dir = temp_dir("index-disk-change");
@@ -1474,6 +889,9 @@ fn the_artifact_index_rechecks_deleted_and_relocated_transcripts_without_an_appe
             child: "/gone/child.jsonl".into(),
             depth: 1,
             name: "child".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     let initial = ledger.live_edges().unwrap();
@@ -1507,6 +925,9 @@ fn artifact_misses_stay_cached_until_a_directory_changes() {
             child: "/gone/child.jsonl".into(),
             depth: 1,
             name: "child".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
         })
         .unwrap();
     let scans = replay::ARTIFACT_SCANS.with(std::cell::Cell::get);
@@ -1523,8 +944,111 @@ fn artifact_misses_stay_cached_until_a_directory_changes() {
         name: "child".into(),
         deleted: None,
         deleted_usage: None,
+        factory: None,
+        decision_child: false,
+        refine_child: false,
     }];
     assert_eq!(ledger.live_edges().unwrap(), expected);
     assert_eq!(ledger.live_edges().unwrap(), expected);
     assert_eq!(replay::ARTIFACT_SCANS.with(std::cell::Cell::get), scans + 2);
+}
+
+#[test]
+fn family_edges_track_restore_and_relocation_without_a_ledger_append() {
+    let dir = temp_dir("family-disk-change");
+    let sessions = dir.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let parent = sessions.join("parent.jsonl");
+    let child = sessions.join("child.jsonl");
+    fs::write(&parent, "{}").unwrap();
+    let parent = canonical_session_path(&parent);
+    fs::write(&child, "{}").unwrap();
+    let ledger = ledger_for(&dir);
+    ledger
+        .append_spawn(&RlmSpawnInput {
+            child_id: "sub".into(),
+            parent: parent.to_string_lossy().into(),
+            child: child.to_string_lossy().into(),
+            depth: 1,
+            name: "child".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
+        })
+        .unwrap();
+    let family_children = || -> Vec<PathBuf> {
+        ledger
+            .family_edges([parent.clone()])
+            .unwrap()
+            .into_iter()
+            .map(|edge| PathBuf::from(edge.child))
+            .collect()
+    };
+    let archived = dir.join("sessions-archive").join("child.jsonl");
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    fs::rename(&child, &archived).unwrap();
+    assert!(family_children().is_empty());
+    fs::rename(&archived, &child).unwrap();
+    assert_eq!(family_children(), vec![canonical_session_path(&child)]);
+    let relocated = dir.join("session-artifacts/parent/sub/child.jsonl");
+    fs::create_dir_all(relocated.parent().unwrap()).unwrap();
+    fs::rename(&child, &relocated).unwrap();
+    assert_eq!(family_children(), vec![canonical_session_path(&relocated)]);
+    fs::remove_file(&relocated).unwrap();
+    assert!(family_children().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn family_edges_recheck_symlink_targets_without_a_ledger_append() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_dir("family-symlink");
+    let parent = dir.join("parent.jsonl");
+    let first = dir.join("first.jsonl");
+    let second = dir.join("second.jsonl");
+    let grandchild = dir.join("grandchild.jsonl");
+    for file in [&parent, &first, &second, &grandchild] {
+        fs::write(file, "{}").unwrap();
+    }
+    let ledger = ledger_for(&dir);
+    for (child_id, parent, child) in [("sub", &parent, &first), ("grand", &first, &grandchild)] {
+        ledger
+            .append_spawn(&RlmSpawnInput {
+                child_id: child_id.into(),
+                parent: parent.to_string_lossy().into(),
+                child: child.to_string_lossy().into(),
+                depth: 1,
+                name: child_id.into(),
+                factory: None,
+                decision_child: false,
+                refine_child: false,
+            })
+            .unwrap();
+    }
+    let family_children = || -> Vec<PathBuf> {
+        ledger
+            .family_edges([parent.clone()])
+            .unwrap()
+            .into_iter()
+            .map(|edge| PathBuf::from(edge.child))
+            .collect()
+    };
+    assert_eq!(
+        family_children(),
+        vec![
+            canonical_session_path(&first),
+            canonical_session_path(&grandchild)
+        ]
+    );
+    fs::remove_file(&first).unwrap();
+    symlink(&second, &first).unwrap();
+    // The retargeted child resolves to its new file; its own children,
+    // recorded under the old path's id, stay in the family.
+    assert_eq!(
+        family_children(),
+        vec![
+            canonical_session_path(&second),
+            canonical_session_path(&grandchild)
+        ]
+    );
 }

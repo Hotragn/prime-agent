@@ -12,6 +12,9 @@ mod autonomous;
 mod compaction;
 mod failover_facts;
 mod goal;
+mod incomplete_reply;
+mod live_auth;
+mod mcp_settings;
 mod model_resolution;
 mod quota_park;
 mod reload;
@@ -19,6 +22,7 @@ mod rlm_children;
 mod saved_context;
 mod session;
 mod streaming;
+mod transport;
 
 fn bare_engine(dir: &std::path::Path) -> AgentSessionEngine {
     let agent_dir = dir.join("agent");
@@ -42,7 +46,7 @@ fn bare_engine(dir: &std::path::Path) -> AgentSessionEngine {
 }
 
 /// A settings.json with an explicit compaction reserve (the f14 battery shape).
-fn write_compaction_settings(dir: &std::path::Path, reserve_tokens: u64) {
+pub(crate) fn write_compaction_settings(dir: &std::path::Path, reserve_tokens: u64) {
     std::fs::create_dir_all(dir.join("agent")).unwrap();
     std::fs::write(
         dir.join("agent").join("settings.json"),
@@ -90,7 +94,7 @@ impl Drop for TelemetryOptIn {
 pub(crate) fn faux_engine_with_settings(
     script: &serde_json::Value,
     reserve_tokens: u64,
-) -> (AgentSessionEngine, tempfile::TempDir) {
+) -> (std::sync::Arc<AgentSessionEngine>, tempfile::TempDir) {
     let dir = tempfile::TempDir::new().unwrap();
     write_compaction_settings(dir.path(), reserve_tokens);
     let engine = AgentSessionEngine::new(AgentEngineConfig {
@@ -109,6 +113,10 @@ pub(crate) fn faux_engine_with_settings(
         queued_steering_probe: None,
     })
     .unwrap();
+    let engine = std::sync::Arc::new(engine);
+    // The worker registers the engine's own arc: the live-auth resolver
+    // upgrades it per provider call.
+    engine.register_arc();
     (engine, dir)
 }
 
@@ -210,51 +218,34 @@ pub(crate) fn compaction_entry_in_entries(engine: &AgentSessionEngine) -> bool {
         .any(|entry| matches!(entry, pa_types::session::FileEntry::Compaction { .. }))
 }
 
-/// Admit one prompt on a parked thread, sharing its events; `started`
-/// flips on the first compaction start event. Returns the join handle.
-pub(crate) fn admit_parked(
+/// Admit one prompt, aborting the compaction from inside the emit of its
+/// `compaction_start`: the earliest moment a client can see the start and
+/// send `abort_compaction`. Returns the run's events.
+pub(crate) fn admit_aborting_at_compaction_start(
     engine: &std::sync::Arc<AgentSessionEngine>,
     message: String,
-    events: std::sync::Arc<std::sync::Mutex<Vec<EngineEvent>>>,
-    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    let engine = std::sync::Arc::clone(engine);
-    std::thread::spawn(move || {
-        engine.run_prompt(
-            0,
-            PromptRequest {
-                batch: Vec::new(),
-                images: Vec::new(),
-                message,
-                source: "user".to_string(),
-                agent_message_id: None,
-                custom_message: None,
-            },
-            &|| false,
-            &mut |event| {
-                if matches!(event, EngineEvent::CompactionStart { .. }) {
-                    started.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                events
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(event);
-                true
-            },
-        );
-    })
-}
-
-/// Wait until the parked admission's compaction started (deadline-bounded).
-pub(crate) fn wait_for_compaction_start(started: &std::sync::atomic::AtomicBool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !started.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the auto compaction never started"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+) -> Vec<EngineEvent> {
+    let mut events = Vec::new();
+    engine.run_prompt(
+        0,
+        PromptRequest {
+            batch: Vec::new(),
+            images: Vec::new(),
+            message,
+            source: "user".to_string(),
+            agent_message_id: None,
+            custom_message: None,
+        },
+        &|| false,
+        &mut |event| {
+            if matches!(event, EngineEvent::CompactionStart { .. }) {
+                engine.abort_auto_compaction();
+            }
+            events.push(event);
+            true
+        },
+    );
+    events
 }
 
 /// The aborted `compaction_end` event: `aborted` with no
@@ -310,15 +301,12 @@ pub(crate) fn assert_cancelled_end_event(
     );
 }
 
-/// A driver loop test harness: faux script + collected events, holding the faux lock.
+/// A driver loop test harness: faux script + collected events.
 #[cfg(test)]
 fn run_prompts(
     script: &serde_json::Value,
     prompts: &[&str],
 ) -> (std::sync::Arc<AgentSessionEngine>, Vec<EngineEvent>) {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().unwrap();
     let engine = AgentSessionEngine::new(AgentEngineConfig {
         cwd: dir.path().to_path_buf(),

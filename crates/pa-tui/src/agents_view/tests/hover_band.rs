@@ -77,6 +77,13 @@ fn a_motion_over_a_heading_or_hint_never_hovers() {
     let row = row_of(&lines, "plain roster").expect("the row renders");
     mode.handle_mouse(&hover_motion(row));
     assert_eq!(mode.hover_row, Some(row));
+    mode.handle_mouse(&hover_motion(0));
+    assert_eq!(
+        mode.hover_row, None,
+        "the nav bar is not a click row either"
+    );
+    mode.handle_mouse(&hover_motion(row));
+    assert_eq!(mode.hover_row, Some(row));
     mode.handle_mouse(&hover_motion(lines.len() - 1));
     assert_eq!(mode.hover_row, None);
     crate::mouse_tracking::disable(&mut std::io::stdout()).expect("disable");
@@ -125,7 +132,7 @@ fn the_hover_and_the_selection_share_the_one_band_color() {
     crate::mouse_tracking::disable(&mut std::io::stdout()).expect("disable");
 }
 
-/// The dropdown's own rows hover like every other row: the merged `N subagents (M running)`
+/// The dropdown's own rows hover like every other row: the merged `N subagents · M running`
 /// summary and the children it expands both carry the light band under the mouse.
 #[test]
 fn the_merged_dropdown_rows_hover_like_every_row() {
@@ -136,7 +143,7 @@ fn the_merged_dropdown_rows_hover_like_every_row() {
     crate::mouse_tracking::enable(&mut std::io::stdout()).expect("enable");
     let mut mode = mode_with_parent_and_child();
     let (lines, _) = mode.render_frame(120, 36);
-    let summary = row_of(&lines, "1 subagents (1 running)").expect("the merged line renders");
+    let summary = row_of(&lines, "1 subagent · 1 running").expect("the merged line renders");
     let light = mode.theme.hover_row_style().bg;
     mode.handle_mouse(&hover_motion(summary));
     assert_eq!(mode.hover_row, Some(summary));

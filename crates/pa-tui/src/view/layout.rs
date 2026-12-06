@@ -188,6 +188,11 @@ pub(crate) struct TranscriptLayout {
 }
 
 impl TranscriptLayout {
+    /// The absolute first row of chat entry `index` (the end sentinel past the last entry).
+    pub(super) fn entry_start(&self, index: usize) -> usize {
+        self.offsets[index.min(self.offsets.len() - 1)]
+    }
+
     pub(super) fn cursor_at(&self, row: usize) -> (usize, usize) {
         if row < self.splash.len() {
             return (0, row);
@@ -267,6 +272,22 @@ impl AgentView {
         }
     }
 
+    /// The rows above the first entry: the splash, or, once a transcript suppressed it, the
+    /// marker of an older history page on its way (styled like the gap row's status row).
+    pub(super) fn top_section_rows(&self, width: usize) -> Vec<Line> {
+        if !self.splash_suppressed {
+            return render_splash(&self.chrome, &self.theme, width);
+        }
+        if self.older_history_loading {
+            return crate::chat::render_text_rows(
+                "Loading older history\u{2026}",
+                self.theme.fg_style(crate::theme::ThemeColor::Dim),
+                width,
+            );
+        }
+        Vec::new()
+    }
+
     /// Measure entries through shared count-only render geometry.
     pub(crate) fn layout_pass(&mut self, width: usize) -> TranscriptLayout {
         self.sparse_enabled = false;
@@ -276,18 +297,12 @@ impl AgentView {
             crate::chat::Detail::Details => 1,
             crate::chat::Detail::All => 2,
         };
-        // A suppressed splash contributes no rows: the offsets start at
-        // the first entry.
-        let splash = if self.splash_suppressed {
-            Vec::new()
-        } else {
-            render_splash(&self.chrome, &self.theme, width)
-        };
+        let splash = self.top_section_rows(width);
         let mut offsets = Vec::with_capacity(self.chat.len() + 1);
         offsets.push(splash.len());
         let mut first = true;
-        let mut preceded_by_tool_activity = false;
         for (index, entry) in self.chat.iter().enumerate() {
+            let preceded_by_tool_activity = self.preceded_by_tool_activity(index);
             let spacing = self.entry_spacing(index, entry, first, preceded_by_tool_activity);
             let cacheable = Self::entry_cacheable(entry);
             let cached_height = self.entry_heights[index][detail]
@@ -298,9 +313,8 @@ impl AgentView {
                 self.entry_heights[index][detail] = Some((spacing, count));
             }
             offsets.push(offsets.last().copied().unwrap_or(0) + count);
-            // TS `precededByToolActivity` = the compact set.
-            preceded_by_tool_activity = Self::is_compact_neighbor(entry);
-            first = false;
+            // A zero-row card (a bare `rlm.end_turn()` cell) does not start the transcript.
+            first = first && Self::renders_nothing(entry);
         }
         let tail = self.render_transcript_tail(width);
         let total = offsets.last().copied().unwrap_or(splash.len()) + tail.len();
@@ -443,7 +457,14 @@ impl AgentView {
             // The entry's visible span feeds the click surface's window
             // map — bounded by the rows on screen.
             if from < rows.len() {
-                self.click.record_window_section(index, from, rows.len());
+                let edit_diff_rows = self.entry_edit_diff_rows(index);
+                self.click.record_window_section(
+                    index,
+                    start.saturating_sub(offset),
+                    from,
+                    rows.len(),
+                    edit_diff_rows,
+                );
             }
         }
         Self::slice_rows(

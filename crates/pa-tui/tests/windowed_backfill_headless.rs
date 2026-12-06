@@ -1,15 +1,17 @@
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+mod support;
+
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use pa_tui::interactive::{
-    run_interactive, HeadlessPlan, HeadlessStep, InteractiveOptions, ModelSelection,
-    SessionSelection, UiMode,
+    run_interactive, HeadlessPlan, HeadlessStep, InteractiveOptions, SessionSelection, UiMode,
 };
 use serde_json::{json, Value};
+
+use support::{serve_connection, session_stats_response, write_json, Request};
 
 const HISTORY_MESSAGES: usize = 4;
 const HISTORY_LEAF_ID: &str = "attached-branch-leaf";
@@ -27,8 +29,6 @@ struct MockSupervisor {
     /// leaves the request in flight across an exit or a transcript rebuild.
     hold_backfill: bool,
     rebuild_response: RebuildResponse,
-    validation_state: Option<Value>,
-    changed_prefix: bool,
     history_leaf_id: Option<&'static str>,
     requests: Arc<Mutex<Vec<Value>>>,
 }
@@ -41,10 +41,6 @@ impl MockSupervisor {
             failures: 0,
             hold_backfill: false,
             rebuild_response: RebuildResponse::FullHistory,
-            validation_state: Some(
-                json!({"compactionCount": 0, "sessionId": "sess-1", "activeSessionId": "s1"}),
-            ),
-            changed_prefix: false,
             history_leaf_id: Some(HISTORY_LEAF_ID),
             requests,
         }
@@ -52,63 +48,26 @@ impl MockSupervisor {
 
     fn serve(mut self) {
         let (stream, _) = self.listener.accept().expect("accept");
-        let mut writer = stream.try_clone().expect("clone mock socket");
-        let mut reader = BufReader::new(stream);
         let mut held_backfill: Option<String> = None;
-
-        let hello = json!({
-            "type": "daemon_hello",
-            "protocol": { "name": "prime-agent.daemon", "version": 7 },
-            "serverCapabilities": [],
-            "clientId": "mock",
-        });
-        write_json(&mut writer, &hello);
-
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            let Ok(envelope) = serde_json::from_str::<Value>(line.trim()) else {
-                continue;
-            };
-            let id = envelope.get("id").and_then(Value::as_str).unwrap_or("");
-            let command = envelope.get("command").cloned().unwrap_or(Value::Null);
-            let command_type = command
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            match command_type {
+        serve_connection(stream, &[], |writer, Request { id, kind, command }| {
+            match kind {
                 "attach" => {
-                    write_json(&mut writer, &attach_response(id, self.windowed));
-                }
-                "get_connection_state" => {
-                    write_json(
-                        &mut writer,
-                        &json!({
-                            "type": "response", "id": id, "command": "get_connection_state",
-                            "success": self.validation_state.is_some(),
-                            "data": self.validation_state,
-                            "error": if self.validation_state.is_none() { json!("validation rejected") } else { Value::Null },
-                        }),
-                    );
+                    write_json(writer, &attach_response(id, self.windowed));
                 }
                 "get_messages" => {
                     self.requests.lock().unwrap().push(command.clone());
                     if self.failures > 0 {
                         self.failures -= 1;
-                        write_json(&mut writer, &history_failure(id));
-                        continue;
+                        write_json(writer, &history_failure(id));
+                        return true;
                     }
-                    if command.get("before").is_some() {
+                    if command["page"].get("before").is_some() {
                         if self.hold_backfill {
                             held_backfill = Some(id.to_string());
                             // The frame is proof the server received this request;
                             // the headless plan cannot leave or reload before it.
                             write_json(
-                                &mut writer,
+                                writer,
                                 &json!({
                                     "type": "session_event", "activeSessionId": "s1",
                                     "event": {"type": "message_end", "message": {
@@ -116,47 +75,30 @@ impl MockSupervisor {
                                     }},
                                 }),
                             );
-                            continue;
+                            return true;
                         }
-                        let mut response = get_messages_response(id, &self);
-                        if self.changed_prefix {
-                            // Simulate a compaction that happened before the prefix read,
-                            // while its completion event has not yet been delivered.
-                            response["data"]["messages"] = json!(all_messages()[4..8]);
-                        }
-                        write_json(&mut writer, &response);
-                        continue;
+                        write_json(writer, &get_messages_response(id, &self));
+                        return true;
                     }
                     if matches!(self.rebuild_response, RebuildResponse::Reject) {
-                        write_json(&mut writer, &history_failure(id));
-                        continue;
+                        write_json(writer, &history_failure(id));
+                        return true;
                     }
-                    // A cursor-less fetch is a transcript rebuild. Release the
+                    // A cursor-less page is a transcript rebuild. Release the
                     // obsolete response before it; the separate unit regression
                     // injects an already-queued note to verify the epoch fence.
                     if let Some(held) = held_backfill.take() {
-                        write_json(&mut writer, &get_messages_response(&held, &self));
+                        write_json(writer, &get_messages_response(&held, &self));
                     }
-                    write_json(&mut writer, &whole_head_response(id));
+                    write_json(writer, &whole_head_response(id));
                 }
                 "get_session_stats" => {
-                    write_json(
-                        &mut writer,
-                        &success_response(
-                            id,
-                            "get_session_stats",
-                            &json!({
-                                "contextUsage": { "tokens": 1200, "contextWindow": 200_000 },
-                                "cost": 0.01,
-                            }),
-                        ),
-                    );
+                    write_json(writer, &session_stats_response(id));
                 }
-                _ => {
-                    write_json(&mut writer, &success_response(id, command_type, &json!({})));
-                }
+                _ => return false,
             }
-        }
+            true
+        });
     }
 }
 
@@ -165,20 +107,6 @@ fn history_failure(id: &str) -> Value {
         "type": "response", "id": id, "command": "get_messages",
         "success": false, "error": "temporary history rejection",
     })
-}
-
-fn success_response(id: &str, command: &str, data: &Value) -> Value {
-    json!({
-        "type": "response", "id": id, "command": command,
-        "success": true, "data": data,
-    })
-}
-
-fn write_json(writer: &mut UnixStream, value: &Value) {
-    let mut line = serde_json::to_string(value).expect("serialize mock frame");
-    line.push('\n');
-    writer.write_all(line.as_bytes()).expect("write mock frame");
-    writer.flush().expect("flush mock frame");
 }
 
 fn message(index: usize) -> Value {
@@ -204,7 +132,7 @@ fn all_messages() -> Vec<Value> {
 fn attach_response(id: &str, windowed: bool) -> Value {
     let messages = all_messages();
     let (snapshot_messages, history_before) = if windowed {
-        (messages[4..].to_vec(), json!(4u64))
+        (messages[4..].to_vec(), json!(entry_id(HISTORY_MESSAGES)))
     } else {
         (messages, Value::Null)
     };
@@ -228,7 +156,7 @@ fn attach_response(id: &str, windowed: bool) -> Value {
         "lastEventCursor": null,
     });
     if windowed {
-        snapshot["historyBefore"] = history_before;
+        snapshot["historyBeforeEntryId"] = history_before;
         snapshot["lastUserPromptMs"] = json!(114u64);
     }
     json!({
@@ -259,7 +187,12 @@ fn get_messages_response(id: &str, supervisor: &MockSupervisor) -> Value {
         "id": id,
         "command": "get_messages",
         "success": true,
-        "data": { "messages": messages },
+        "data": {
+            "messages": messages,
+            "firstEntryId": entry_id(0),
+            "lastEntryId": entry_id(HISTORY_MESSAGES - 1),
+            "more": false,
+        },
     });
     if let Some(history_leaf_id) = supervisor.history_leaf_id {
         response["data"]["historyLeafId"] = json!(history_leaf_id);
@@ -273,45 +206,24 @@ fn whole_head_response(id: &str) -> Value {
         "id": id,
         "command": "get_messages",
         "success": true,
-        "data": { "messages": all_messages() },
+        "data": {
+            "messages": all_messages(),
+            "firstEntryId": entry_id(0),
+            "lastEntryId": entry_id(15),
+            "more": false,
+            "historyLeafId": HISTORY_LEAF_ID,
+        },
     })
+}
+
+fn entry_id(index: usize) -> String {
+    format!("e{index:02}")
 }
 
 fn options(socket: PathBuf) -> InteractiveOptions {
     InteractiveOptions {
-        models: None,
-        socket_path: socket,
-        cwd: PathBuf::from("/tmp"),
-        session_dir: None,
-        script_path: None,
-        model_selection: ModelSelection::default(),
-        model_catalog: Vec::new(),
-        model_configured_providers: std::collections::HashSet::default(),
-        model_recent_models: Vec::new(),
-        default_thinking_level: None,
-        no_session: false,
         session: SessionSelection::Attach("s1".to_string()),
-        initial_message: None,
-        show_images: true,
-        fullscreen_mouse: true,
-        theme: "prime".to_string(),
-        code_block_indent: "  ".to_string(),
-        tree_filter_mode: String::new(),
-        branch_summary_skip_prompt: false,
-        version: "0.0.0".to_string(),
-        onboarding: None,
-        telemetry_disabled: None,
-        client_auth: None,
-        traces: None,
-        provider_auth: None,
-        update_commands: None,
-        telemetry: None,
-        keybindings: pa_tui::keybindings::KeybindingsManager::new(),
-        session_rlm_depth: None,
-        prompt_stash: std::sync::Arc::default(),
-        session_has_children: false,
-        restore_dock_focus: false,
-        client_settings: None,
+        ..support::options(socket)
     }
 }
 
@@ -324,21 +236,12 @@ fn run_attached_with_failures(
     failures: usize,
     steps: Vec<HeadlessStep>,
 ) -> (Vec<String>, Vec<Value>) {
-    run_attached_with_validation(
-        windowed,
-        failures,
-        /*changed_prefix*/ false,
-        None,
-        Some(HISTORY_LEAF_ID),
-        steps,
-    )
+    run_attached_with_validation(windowed, failures, Some(HISTORY_LEAF_ID), steps)
 }
 
 fn run_attached_with_validation(
     windowed: bool,
     failures: usize,
-    changed_prefix: bool,
-    validation_state: Option<Value>,
     history_leaf_id: Option<&'static str>,
     steps: Vec<HeadlessStep>,
 ) -> (Vec<String>, Vec<Value>) {
@@ -349,10 +252,6 @@ fn run_attached_with_validation(
     let mut supervisor = MockSupervisor::bind(&socket, windowed, Arc::clone(&requests));
     supervisor.failures = failures;
     supervisor.history_leaf_id = history_leaf_id;
-    if changed_prefix {
-        supervisor.validation_state = validation_state;
-        supervisor.changed_prefix = true;
-    }
     let handle = std::thread::spawn(move || supervisor.serve());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -486,8 +385,8 @@ fn a_windowed_open_backfills_history_above_the_tail() {
     );
     assert_eq!(requests.len(), 1, "exactly one backfill request");
     assert_eq!(
-        requests[0]["before"],
-        json!(HISTORY_MESSAGES as u64),
+        requests[0]["page"]["before"],
+        json!(entry_id(HISTORY_MESSAGES)),
         "the backfill requests the omitted history range"
     );
     assert_eq!(
@@ -506,11 +405,9 @@ fn an_unverified_history_leaf_echo_keeps_the_attached_tail_and_reports_incomplet
         let (frames, requests) = run_attached_with_validation(
             /*windowed*/ true,
             /*failures*/ 0,
-            /*changed_prefix*/ false,
-            None,
             history_leaf_id,
             vec![HeadlessStep::WaitRender {
-                needle: "Older history could not be loaded".to_string(),
+                needle: "History could not be loaded".to_string(),
                 timeout_ms: 5000,
             }],
         );
@@ -522,7 +419,7 @@ fn an_unverified_history_leaf_echo_keeps_the_attached_tail_and_reports_incomplet
         assert!(
             frames
                 .iter()
-                .any(|frame| frame.contains("Older history could not be loaded")),
+                .any(|frame| frame.contains("History could not be loaded")),
             "an absent or wrong history anchor must fail visibly: {history_leaf_id:?}"
         );
         assert_eq!(requests[0]["historyLeafId"], json!(HISTORY_LEAF_ID));
@@ -581,13 +478,13 @@ fn a_rejected_backfill_retries_then_reports_incomplete_history() {
         true,
         /*failures*/ 2,
         vec![HeadlessStep::WaitRender {
-            needle: "Older history could not be loaded".to_string(),
+            needle: "History could not be loaded".to_string(),
             timeout_ms: 5000,
         }],
     );
     assert!(frames
         .iter()
-        .any(|frame| frame.contains("Older history could not be loaded")));
+        .any(|frame| frame.contains("History could not be loaded")));
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
 }
@@ -609,8 +506,8 @@ fn an_exit_with_backfill_in_flight_releases_the_daemon_connection() {
         "the held history request stayed in flight across the run: {requests:?}"
     );
     assert_eq!(
-        requests[0]["before"],
-        json!(HISTORY_MESSAGES as u64),
+        requests[0]["page"]["before"],
+        json!(entry_id(HISTORY_MESSAGES)),
         "the windowed attach armed exactly the history backfill: {requests:?}"
     );
     assert!(!frames.is_empty(), "frames were captured");
@@ -654,12 +551,12 @@ fn a_reload_rebuild_during_an_in_flight_backfill_keeps_rows_unique_and_ordered()
         "one held backfill page plus the reload's whole-head rebuild: {requests:?}"
     );
     assert_eq!(
-        requests[0]["before"],
-        json!(HISTORY_MESSAGES as u64),
+        requests[0]["page"]["before"],
+        json!(entry_id(HISTORY_MESSAGES)),
         "the backfill page carries the history cursor: {requests:?}"
     );
     assert!(
-        requests[1].get("before").is_none(),
+        requests[1]["page"].get("before").is_none(),
         "the rebuild fetches the whole head without a cursor: {requests:?}"
     );
     for (index, frame) in frames.iter().enumerate() {
@@ -675,48 +572,6 @@ fn a_reload_rebuild_during_an_in_flight_backfill_keeps_rows_unique_and_ordered()
         Some("msg-00"),
         "the rebuild's true top renders the first message: {final_frame}"
     );
-}
-
-#[test]
-fn a_changed_or_unverifiable_prefix_is_rejected_before_the_compaction_event() {
-    for state in [
-        Some(json!({"compactionCount": 1, "sessionId": "sess-1", "activeSessionId": "s1"})),
-        Some(json!({"sessionId": "sess-1", "activeSessionId": "s1"})),
-        Some(json!({"compactionCount": 0, "sessionId": "replacement", "activeSessionId": "s1"})),
-        Some(
-            json!({"compactionCount": 0, "sessionId": "sess-1", "activeSessionId": "replacement"}),
-        ),
-        None,
-    ] {
-        let (frames, requests) = run_attached_with_validation(
-            /*windowed*/ true,
-            /*failures*/ 0,
-            /*changed_prefix*/ true,
-            state,
-            Some(HISTORY_LEAF_ID),
-            vec![HeadlessStep::WaitRender {
-                needle: "Older history could not be loaded".to_string(),
-                timeout_ms: 5000,
-            }],
-        );
-        for frame in &frames {
-            let markers = collapsed_markers(frame);
-            assert!(
-                markers.windows(2).all(|pair| pair[0] < pair[1]),
-                "the changed prefix must never duplicate existing tail rows: {frame}"
-            );
-        }
-        assert_eq!(requests.len(), 1, "one prefix read before validation");
-        assert!(
-            frames
-                .iter()
-                .any(|frame| frame.contains("Older history could not be loaded")),
-            "mismatched or unverified history is reported rather than silently prepended"
-        );
-        assert!(!frames
-            .iter()
-            .any(|frame| frame.contains("timed out waiting")));
-    }
 }
 
 #[test]
@@ -743,9 +598,12 @@ fn a_failed_rebuild_reports_cancelled_incomplete_history() {
         2,
         "held prefix and failed whole-history rebuild only"
     );
-    assert_eq!(requests[0]["before"], json!(HISTORY_MESSAGES as u64));
+    assert_eq!(
+        requests[0]["page"]["before"],
+        json!(entry_id(HISTORY_MESSAGES))
+    );
     assert!(
-        requests[1].get("before").is_none(),
+        requests[1]["page"].get("before").is_none(),
         "the cancelled positional cursor is never rearmed"
     );
     assert!(

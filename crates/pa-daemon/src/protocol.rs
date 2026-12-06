@@ -92,6 +92,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_connection_state",
     "get_messages",
     "get_rlm_children",
+    "get_semantic_edges",
     "get_session_stats",
     "get_context_tree",
     "get_commands",
@@ -115,7 +116,6 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "heartbeat_update",
     "set_model",
     "cycle_model",
-    "set_scoped_models",
     "set_thinking_level",
     "cycle_thinking_level",
     "set_service_tier",
@@ -129,6 +129,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "abort_compaction",
     "abort_branch_summary",
     "abort_retry",
+    "retire_continuations",
     "reload",
     "new_session",
     "switch_session",
@@ -158,6 +159,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "kill_kernel_bash",
     "worker_register",
     "worker_roster_delta",
+    "worker_usage",
     "get_worker_peer_transport",
     "commit_update_restart",
     "update_restore_status",
@@ -165,6 +167,11 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "set_mcp_static_token",
     "remove_mcp_connection",
     "mark_anthropic_warning_shown",
+    "list_persistent_shells",
+    "tail_persistent_shell",
+    "kill_persistent_shell",
+    "get_session_messages",
+    "search_session_content",
 ];
 
 /// Parsed client command envelope.
@@ -336,6 +343,8 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "side_question_transcript",
                 "transient_bash",
                 "kernel_bash_activity",
+                "persistent_shells",
+                "session_content_search",
                 "factory_activity",
                 "session_input_admission",
                 "prompt_admission_cancellation",
@@ -347,6 +356,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "session_input_pause",
                 "acp_mcp_servers",
                 "abort_and_send_queued",
+                "background_cell_abort",
                 "agent_roster",
                 "direct_peer_transport",
             ]
@@ -702,7 +712,13 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::GetMessages {
             active_session_id, ..
         }
+        | DaemonCommand::GetSessionMessages {
+            active_session_id, ..
+        }
         | DaemonCommand::GetRlmChildren {
+            active_session_id, ..
+        }
+        | DaemonCommand::GetSemanticEdges {
             active_session_id, ..
         }
         | DaemonCommand::GetSessionStats {
@@ -774,9 +790,6 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::CycleModel {
             active_session_id, ..
         }
-        | DaemonCommand::SetScopedModels {
-            active_session_id, ..
-        }
         | DaemonCommand::SetThinkingLevel {
             active_session_id, ..
         }
@@ -814,6 +827,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
             active_session_id, ..
         }
         | DaemonCommand::AbortRetry {
+            active_session_id, ..
+        }
+        | DaemonCommand::RetireContinuations {
             active_session_id, ..
         }
         | DaemonCommand::ExecuteBashAndWait {
@@ -919,6 +935,7 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::RosterSubscribe { .. }
         | DaemonCommand::WorkerIdlePassivation { .. }
         | DaemonCommand::WorkerRosterDelta { .. }
+        | DaemonCommand::WorkerUsage { .. }
         | DaemonCommand::RosterUnsubscribe { .. }
         | DaemonCommand::Create { .. }
         | DaemonCommand::SendMessage { .. }
@@ -926,6 +943,10 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::PrepareUpdateRestart { .. }
         | DaemonCommand::CommitUpdateRestart { .. }
         | DaemonCommand::UpdateRestoreStatus { .. }
+        | DaemonCommand::ListPersistentShells { .. }
+        | DaemonCommand::SearchSessionContent { .. }
+        | DaemonCommand::TailPersistentShell { .. }
+        | DaemonCommand::KillPersistentShell { .. }
         | DaemonCommand::Restart { .. }
         | DaemonCommand::Shutdown { .. } => None,
     }
@@ -942,6 +963,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::RosterSubscribe { .. } => "roster_subscribe",
         DaemonCommand::WorkerIdlePassivation { .. } => "worker_idle_passivation",
         DaemonCommand::WorkerRosterDelta { .. } => "worker_roster_delta",
+        DaemonCommand::WorkerUsage { .. } => "worker_usage",
         DaemonCommand::RosterUnsubscribe { .. } => "roster_unsubscribe",
         DaemonCommand::Create { .. } => "create",
         DaemonCommand::Attach { .. } => "attach",
@@ -974,6 +996,10 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::ListKernelBash { .. } => "list_kernel_bash",
         DaemonCommand::TailKernelBash { .. } => "tail_kernel_bash",
         DaemonCommand::KillKernelBash { .. } => "kill_kernel_bash",
+        DaemonCommand::ListPersistentShells { .. } => "list_persistent_shells",
+        DaemonCommand::SearchSessionContent { .. } => "search_session_content",
+        DaemonCommand::TailPersistentShell { .. } => "tail_persistent_shell",
+        DaemonCommand::KillPersistentShell { .. } => "kill_persistent_shell",
         DaemonCommand::CancelRlmChild { .. } => "cancel_rlm_child",
         DaemonCommand::FactoryActivity { .. } => "factory_activity",
         DaemonCommand::DeleteRlmSubagent { .. } => "delete_rlm_subagent",
@@ -983,7 +1009,9 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetState { .. } => "get_state",
         DaemonCommand::GetConnectionState { .. } => "get_connection_state",
         DaemonCommand::GetMessages { .. } => "get_messages",
+        DaemonCommand::GetSessionMessages { .. } => "get_session_messages",
         DaemonCommand::GetRlmChildren { .. } => "get_rlm_children",
+        DaemonCommand::GetSemanticEdges { .. } => "get_semantic_edges",
         DaemonCommand::GetSessionStats { .. } => "get_session_stats",
         DaemonCommand::GetContextTree { .. } => "get_context_tree",
         DaemonCommand::GetCommands { .. } => "get_commands",
@@ -1010,7 +1038,6 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::HeartbeatUpdate { .. } => "heartbeat_update",
         DaemonCommand::SetModel { .. } => "set_model",
         DaemonCommand::CycleModel { .. } => "cycle_model",
-        DaemonCommand::SetScopedModels { .. } => "set_scoped_models",
         DaemonCommand::SetThinkingLevel { .. } => "set_thinking_level",
         DaemonCommand::SetServiceTier { .. } => "set_service_tier",
         DaemonCommand::CycleThinkingLevel { .. } => "cycle_thinking_level",
@@ -1024,6 +1051,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::AbortCompaction { .. } => "abort_compaction",
         DaemonCommand::AbortBranchSummary { .. } => "abort_branch_summary",
         DaemonCommand::AbortRetry { .. } => "abort_retry",
+        DaemonCommand::RetireContinuations { .. } => "retire_continuations",
         DaemonCommand::ExecuteBashAndWait { .. } => "execute_bash_and_wait",
         DaemonCommand::Reload { .. } => "reload",
         DaemonCommand::NewSession { .. } => "new_session",

@@ -4,6 +4,9 @@
 //! survive the same window.
 #![cfg(unix)]
 
+#[path = "support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::io::Write as _;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -77,11 +80,7 @@ fn spawn_worker_with_window(
 }
 
 fn wait_worker_socket(socket: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "worker socket never appeared");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    daemon_socket::wait_until_listening(socket, Duration::from_secs(15));
 }
 
 fn wait_exit(child: &mut Child, budget: Duration) -> bool {
@@ -110,7 +109,9 @@ fn orphaned_worker_exits_when_the_supervisor_socket_never_answers() {
         "the orphaned worker exited on the supervisor-lost window"
     );
     // The TS graceful exit owns its socket file: the orphan exit removes
-    // it, so a respawn does not wait out the stale-socket path.
+    // it, so a respawn does not wait out the stale-socket path. Off Linux
+    // the closed-listener probe never confirms closure, so the file stays.
+    #[cfg(target_os = "linux")]
     assert!(
         !dir.path().join("worker.sock").exists(),
         "the exited worker removed its socket file"

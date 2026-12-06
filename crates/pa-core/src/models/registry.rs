@@ -1,7 +1,7 @@
 //! `ModelRegistry`: composes built-in, custom (models.json), and Prime Inference
 //! catalogs; resolves request auth per provider/model.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use pa_types::ai::{
@@ -12,14 +12,9 @@ use crate::auth::manager::AuthStorage;
 use crate::auth::types::{AuthCredential, PRIME_INFERENCE_PROVIDER_ID};
 
 use super::catalog_chain;
-use super::custom::{apply_model_override, load_custom_models, merge_compat, CustomModelsResult};
-use super::prime_inference::is_private_prime_inference_model;
-use super::private_auth::{
-    fetch_authorized_private_prime_inference_models, is_offline_mode_enabled,
-    private_prime_authorization_fingerprint, read_private_prime_authorization_cache,
-    write_private_prime_authorization_cache, PrivatePrimeAuthorizationCache,
-    PRIVATE_BACKGROUND_TIMEOUT_MS, PRIVATE_MODEL_TIMEOUT_MS,
-    PRIVATE_PRIME_AUTHORIZATION_CACHE_TTL_MS,
+use super::custom::{
+    apply_model_override, load_custom_models, merge_compat, CustomModelExplicitFields,
+    CustomModelsResult,
 };
 
 /// Request-auth bits a provider can configure in models.json.
@@ -40,6 +35,11 @@ pub struct ResolvedRequestAuth {
     /// composed request headers randomly.
     pub headers: Option<BTreeMap<String, String>>,
     pub error: Option<String>,
+    /// The per-call request model (TS `requestModel`): for xAI, the model
+    /// shaped for the credential the lookup serves — the stored
+    /// subscription's openai-responses shape or the configured API-key
+    /// shape. `None` keeps the caller's model.
+    pub request_model: Option<Model>,
 }
 
 /// Why a `set_model` selection failed to resolve: the provider is not
@@ -89,10 +89,12 @@ pub struct ModelRegistry {
     load_error: Option<String>,
     provider_request_configs: HashMap<String, ProviderRequestConfig>,
     model_request_headers: HashMap<String, BTreeMap<String, String>>,
-    explicit_private_ids: HashSet<String>,
-    authorized_private_ids: HashSet<String>,
-    authorized_private_models: Vec<Model>,
-    authorized_team_id: Option<String>,
+    /// TS `xaiModelSources`: every xAI model id's configured
+    /// (pre-adaptation) model, re-recorded at every load. The per-call
+    /// request model in [`Self::get_api_key_and_headers`] re-resolves
+    /// against this map, so it follows the credential that serves the
+    /// call, not the credential the load saw.
+    xai_model_sources: HashMap<String, Model>,
     /// The process-shared live catalog chain (`catalog_chain::catalog_for`);
     /// `resolve()` sources built-ins from it.
     catalog: std::sync::Arc<pa_models::ModelCatalog>,
@@ -178,10 +180,7 @@ impl ModelRegistry {
             load_error: None,
             provider_request_configs: HashMap::new(),
             model_request_headers: HashMap::new(),
-            explicit_private_ids: HashSet::new(),
-            authorized_private_ids: HashSet::new(),
-            authorized_private_models: Vec::new(),
-            authorized_team_id: None,
+            xai_model_sources: HashMap::new(),
             catalog,
         };
         registry.load_models();
@@ -208,25 +207,36 @@ impl ModelRegistry {
         &self.models
     }
 
-    /// Models whose provider has configured auth, with unauthorized private
-    /// Prime Inference models gated out. The per-model auth probe is answered
-    /// once per provider: each probe rebuilds the auth-source candidates.
+    /// Models whose provider has configured auth. Private Prime Inference
+    /// models need no extra gate: only the account's scoped snapshot and
+    /// models.json list them. The per-model auth probe is answered once per
+    /// provider: each probe rebuilds the auth-source candidates.
     pub fn get_available(&self) -> Vec<&Model> {
         let mut auth_by_provider: HashMap<&str, bool> = HashMap::new();
         self.models
             .iter()
             .filter(|model| {
-                (!is_private_prime_inference_model(model)
-                    || self.is_authorized_private_model(model))
-                    && *auth_by_provider
-                        .entry(model.provider.as_str())
-                        .or_insert_with(|| self.has_configured_auth(model))
+                *auth_by_provider
+                    .entry(model.provider.as_str())
+                    .or_insert_with(|| self.has_configured_auth(model))
             })
             .collect()
     }
 
     /// Models `rlm.find_models` may search: auth-configured, and not on a
     /// stale or expired provider credential (probe answered once per provider).
+    /// The live Prime Inference models for the stored credentials, in
+    /// server order. Empty when no credentialed fetch has landed:
+    /// `resolve(None)` returns the compiled table, not the live one, so
+    /// the startup chain's live fallback must source this snapshot, never
+    /// the uncredentialed base (which would substitute compiled entries
+    /// and pick a model whose provider may not be authenticated).
+    pub fn live_prime_inference_models(&mut self) -> Vec<Model> {
+        self.prime_credentials()
+            .and_then(|credentials| self.catalog.live_prime_inference_snapshot(&credentials))
+            .unwrap_or_default()
+    }
+
     pub fn get_rlm_searchable_models(&self) -> Vec<&Model> {
         let mut status_by_provider: HashMap<&str, bool> = HashMap::new();
         self.get_available()
@@ -315,66 +325,11 @@ impl ModelRegistry {
         })
     }
 
-    /// Reload built-in + custom models and provider request configs from disk,
-    /// adopting the on-disk private Prime Inference authorization cache without
-    /// network access. Sync callers must call this before `get_available`.
-    pub fn load_private_authorization_from_cache(&mut self) {
-        let api_key = self.auth.get_api_key(PRIME_INFERENCE_PROVIDER_ID);
-        let team_headers = self.auth.get_provider_headers(PRIME_INFERENCE_PROVIDER_ID);
-        let team_id = team_headers
-            .as_ref()
-            .and_then(|headers| headers.get("X-Prime-Team-ID").cloned());
-        let (Some(api_key), Some(team_id)) = (api_key, team_id) else {
-            return;
-        };
-        let fingerprint = private_prime_authorization_fingerprint(&api_key, &team_id);
-        let Some(models_json_path) = self.models_json_path.clone() else {
-            return;
-        };
-        let Some(PrivatePrimeAuthorizationCache {
-            fingerprint: cached_fingerprint,
-            models,
-            ..
-        }) = read_private_prime_authorization_cache(&models_json_path)
-        else {
-            return;
-        };
-        if cached_fingerprint != fingerprint {
-            return;
-        }
-        self.authorized_private_models = models;
-        self.authorized_private_ids = self
-            .authorized_private_models
-            .iter()
-            .map(|model| model.id.clone())
-            .collect();
-        self.authorized_team_id = Some(team_id);
-        self.load_models();
-    }
-
     pub fn refresh(&mut self) {
         self.provider_request_configs.clear();
         self.model_request_headers.clear();
-        self.explicit_private_ids.clear();
         self.load_error = None;
         self.auth.reload();
-        // Direct refreshes invalidate changed auth immediately but preserve
-        // same-team stale recovery.
-        let team_id = self
-            .auth
-            .get_provider_headers(PRIME_INFERENCE_PROVIDER_ID)
-            .and_then(|headers| headers.get("X-Prime-Team-ID").cloned());
-        let stale_status = matches!(
-            self.auth
-                .get_auth_status(PRIME_INFERENCE_PROVIDER_ID)
-                .source,
-            Some(crate::auth::types::AuthSource::Stale)
-        );
-        if !stale_status || team_id.is_none() || team_id != self.authorized_team_id {
-            self.authorized_private_ids.clear();
-            self.authorized_private_models.clear();
-            self.authorized_team_id = None;
-        }
         self.load_models();
     }
 
@@ -387,26 +342,9 @@ impl ModelRegistry {
         if let Some(error) = &result.error {
             self.load_error = Some(error.clone());
         }
-        self.explicit_private_ids = result
-            .models
-            .iter()
-            .filter(|model| is_private_prime_inference_model(model))
-            .map(|model| model.id.clone())
-            .collect();
-
-        // Private models: bundled table + authorized set, deduped by id.
-        let mut private_models: HashMap<String, Model> = HashMap::new();
-        for model in super::private_auth::get_private_prime_inference_models() {
-            private_models.insert(model.id.clone(), model);
-        }
-        for model in &self.authorized_private_models {
-            private_models.insert(model.id.clone(), model.clone());
-        }
-
         let credentials = self.prime_credentials();
-        let mut built_in = self.load_built_in_models(&result, credentials.as_ref());
-        built_in.extend(private_models.into_values());
-        self.models = Self::merge_custom_models(built_in, result.models);
+        let built_in = self.load_built_in_models(&result, credentials.as_ref());
+        self.models = Self::merge_custom_models(built_in, result.models, &result.explicit_fields);
         self.apply_subscription_model_adaptations();
     }
 
@@ -414,6 +352,17 @@ impl ModelRegistry {
     /// applied at load: stored credentials rewrite the affected models, and
     /// the registry reloads after every credential change.
     fn apply_subscription_model_adaptations(&mut self) {
+        // Re-record the configured (pre-adaptation) model for every xAI id
+        // at every load (TS `xaiModelSources`): the per-call request model
+        // resolves against this map, so it follows the credential that
+        // serves the call, never the credential the load saw.
+        self.xai_model_sources.clear();
+        for model in &self.models {
+            if model.provider == crate::auth::XAI_PROVIDER_ID {
+                self.xai_model_sources
+                    .insert(model.id.clone(), model.clone());
+            }
+        }
         let copilot_credential = self
             .auth
             .get_all()
@@ -552,11 +501,15 @@ impl ModelRegistry {
             .into_iter()
             .map(|mut model| {
                 if let Some(provider_override) = custom.provider_overrides.get(&model.provider) {
-                    if provider_override.base_url.is_some() {
-                        model.base_url = provider_override
-                            .base_url
-                            .clone()
-                            .unwrap_or_else(|| model.base_url.clone());
+                    if let Some(base_url) = &provider_override.base_url {
+                        model.base_url = base_url.clone();
+                        // The live catalog's serving class labels the
+                        // official endpoint; a user-replaced endpoint voids
+                        // it (the label must not claim a serving path the
+                        // route no longer uses).
+                        if model.provider == PRIME_INFERENCE_PROVIDER_ID {
+                            model.serving = None;
+                        }
                     }
                     if provider_override.compat.is_some() {
                         model.compat =
@@ -575,238 +528,90 @@ impl ModelRegistry {
             .collect()
     }
 
-    /// Custom models win on provider+id conflicts.
-    fn merge_custom_models(mut built_in: Vec<Model>, custom: Vec<Model>) -> Vec<Model> {
-        for custom_model in custom {
+    /// Custom models win on provider+id conflicts; fields omitted from a
+    /// `models.json` stub (`contextWindow`, `maxTokens`, `thinkingLevelMap`,
+    /// `compat`) inherit from the matching built-in entry instead of falling
+    /// back to the 128K/16K standalone defaults.
+    fn merge_custom_models(
+        mut built_in: Vec<Model>,
+        custom: Vec<Model>,
+        explicit_fields: &HashMap<(String, String), CustomModelExplicitFields>,
+    ) -> Vec<Model> {
+        for mut custom_model in custom {
+            let key = (custom_model.provider.clone(), custom_model.id.clone());
             match built_in.iter().position(|model| {
                 model.provider == custom_model.provider && model.id == custom_model.id
             }) {
-                Some(index) => built_in[index] = custom_model,
+                Some(index) => {
+                    let existing = &built_in[index];
+                    let explicit = explicit_fields.get(&key).copied().unwrap_or_default();
+                    if !explicit.context_window {
+                        custom_model.context_window = existing.context_window;
+                    }
+                    if !explicit.max_tokens {
+                        custom_model.max_tokens = existing.max_tokens;
+                        custom_model.max_tokens_explicit = existing.max_tokens_explicit;
+                    }
+                    if !explicit.thinking_level_map {
+                        custom_model
+                            .thinking_level_map
+                            .clone_from(&existing.thinking_level_map);
+                    }
+                    custom_model.compat =
+                        merge_compat(existing.compat.as_ref(), custom_model.compat);
+                    built_in[index] = custom_model;
+                }
                 None => built_in.push(custom_model),
             }
         }
         built_in
     }
 
-    /// Reload local state and refresh entitlements (live catalog + private
-    /// auth). Both fetches are awaited, so the resolved catalog reflects
-    /// them when the call returns.
+    /// Reload local state and refresh the live catalog (the provider catalog
+    /// and the account's scoped Prime Inference snapshot, which carries its
+    /// private routes). Both fetches are awaited, so the resolved catalog
+    /// reflects them when the call returns.
     pub async fn refresh_available_models(&mut self) -> Vec<Model> {
-        self.refresh_available_models_forced(false).await
+        self.refresh_available_models_for_trigger(pa_models::RefreshTrigger::PickerOpen)
+            .await
+            .0
     }
 
     /// [`ModelRegistry::refresh_available_models`] with the refresh trigger's
-    /// gating: forced triggers (startup, auth change) skip the hourly catalog
-    /// gate, picker-open keeps it; private authorization keeps its own gating.
+    /// gating: forced triggers (startup, auth change, reload) skip the hourly
+    /// catalog gate, picker-open keeps it.
     pub async fn refresh_available_models_with_trigger(
         &mut self,
         trigger: pa_models::RefreshTrigger,
     ) -> Vec<Model> {
-        self.refresh_available_models_forced(trigger.forced()).await
+        self.refresh_available_models_for_trigger(trigger).await.0
     }
 
-    /// The awaited refresh body: reload, the gated-or-forced chain fetch, the
-    /// private-authorization refresh, then the auth-filtered catalog.
-    async fn refresh_available_models_forced(&mut self, force: bool) -> Vec<Model> {
-        let previous_ids = self.authorized_private_ids.clone();
-        let previous_team = self.authorized_team_id.clone();
-        let previous_models = self.authorized_private_models.clone();
+    /// Force-refresh both catalog layers (provider catalog + the account's
+    /// scoped Prime Inference snapshot, which carries its authorized private
+    /// routes) via [`pa_models::RefreshTrigger::Reload`], bypassing the 1-hour
+    /// TTL and reloading this registry in place. Failed fetches report a
+    /// non-fatal [`pa_models::CatalogRefreshReport`].
+    pub async fn force_refresh_catalog(&mut self) -> pa_models::CatalogRefreshReport {
+        self.refresh_available_models_for_trigger(pa_models::RefreshTrigger::Reload)
+            .await
+            .1
+    }
+
+    /// The awaited refresh body: reload, the trigger-gated chain fetch,
+    /// then the auth-filtered catalog and refresh report.
+    async fn refresh_available_models_for_trigger(
+        &mut self,
+        trigger: pa_models::RefreshTrigger,
+    ) -> (Vec<Model>, pa_models::CatalogRefreshReport) {
         self.refresh();
         let credentials = self.prime_credentials();
-        self.catalog
-            .refresh_with_credentials(force, credentials.as_ref())
+        let report = self
+            .catalog
+            .refresh_with_credentials_report(trigger, credentials.as_ref())
             .await;
         self.load_models();
-        self.refresh_private_prime_inference_authorization(
-            previous_ids,
-            previous_team,
-            previous_models,
-        )
-        .await;
-        self.get_available().into_iter().cloned().collect()
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn refresh_private_prime_inference_authorization(
-        &mut self,
-        previous_ids: HashSet<String>,
-        previous_team: Option<String>,
-        previous_models: Vec<Model>,
-    ) {
-        let api_key = self.auth.get_api_key(PRIME_INFERENCE_PROVIDER_ID);
-        let team_headers = self.auth.get_provider_headers(PRIME_INFERENCE_PROVIDER_ID);
-        let team_id = team_headers
-            .as_ref()
-            .and_then(|headers| headers.get("X-Prime-Team-ID").cloned());
-        let Some(api_key) = api_key else {
-            return self.clear_private_authorization();
-        };
-        let (Some(team_headers), Some(team_id)) = (team_headers, team_id) else {
-            return self.clear_private_authorization();
-        };
-
-        let fingerprint = private_prime_authorization_fingerprint(&api_key, &team_id);
-        if let Some(cache_path) = self.models_json_path.clone() {
-            let cached = read_private_prime_authorization_cache(&cache_path);
-            if let Some(PrivatePrimeAuthorizationCache {
-                fingerprint: cached_fingerprint,
-                models,
-                refreshed_at,
-                ..
-            }) = cached
-            {
-                if cached_fingerprint == fingerprint {
-                    self.authorized_private_models.clone_from(&models);
-                    self.authorized_private_ids =
-                        models.iter().map(|model| model.id.clone()).collect();
-                    self.authorized_team_id = Some(team_id.clone());
-                    self.load_models();
-                    let fresh =
-                        now_millis() - refreshed_at < PRIVATE_PRIME_AUTHORIZATION_CACHE_TTL_MS;
-                    if is_offline_mode_enabled() || fresh {
-                        return;
-                    }
-                    return self
-                        .background_private_refresh(
-                            api_key,
-                            team_headers,
-                            team_id,
-                            fingerprint,
-                            cache_path,
-                        )
-                        .await;
-                }
-            }
-        }
-        if is_offline_mode_enabled() {
-            return self.clear_private_authorization();
-        }
-
-        let public_ids = self.public_prime_inference_ids();
-        let fetched = fetch_authorized_private_prime_inference_models(
-            self.catalog.prime_inference_base_url(),
-            &api_key,
-            &team_headers,
-            &public_ids,
-            PRIVATE_MODEL_TIMEOUT_MS,
-        )
-        .await;
-        if let Ok(authorized) = fetched {
-            self.authorized_private_ids = authorized
-                .models
-                .iter()
-                .map(|model| model.id.clone())
-                .collect();
-            self.authorized_private_models
-                .clone_from(&authorized.models);
-            self.authorized_team_id = Some(team_id);
-            self.load_models();
-            if let Some(cache_path) = self.models_json_path.clone() {
-                write_private_prime_authorization_cache(
-                    &cache_path,
-                    &PrivatePrimeAuthorizationCache {
-                        fingerprint,
-                        items: authorized.items,
-                        models: authorized.models,
-                        refreshed_at: now_millis(),
-                    },
-                );
-            }
-        } else {
-            // Fetch failed: keep previous state for the same team.
-            self.authorized_private_ids = previous_ids;
-            self.authorized_private_models = previous_models;
-            self.authorized_team_id = previous_team;
-            self.load_models();
-        }
-    }
-
-    async fn background_private_refresh(
-        &mut self,
-        api_key: String,
-        team_headers: HashMap<String, String>,
-        team_id: String,
-        fingerprint: String,
-        cache_path: PathBuf,
-    ) {
-        let public_ids = self.public_prime_inference_ids();
-        let Ok(authorized) = fetch_authorized_private_prime_inference_models(
-            self.catalog.prime_inference_base_url(),
-            &api_key,
-            &team_headers,
-            &public_ids,
-            PRIVATE_BACKGROUND_TIMEOUT_MS,
-        )
-        .await
-        else {
-            return;
-        };
-        // Apply only if the credentials did not change while fetching.
-        if private_prime_authorization_fingerprint(&api_key, &team_id) != fingerprint {
-            return;
-        }
-        self.authorized_private_ids = authorized
-            .models
-            .iter()
-            .map(|model| model.id.clone())
-            .collect();
-        self.authorized_private_models
-            .clone_from(&authorized.models);
-        self.authorized_team_id = Some(team_id);
-        self.load_models();
-        write_private_prime_authorization_cache(
-            &cache_path,
-            &PrivatePrimeAuthorizationCache {
-                fingerprint,
-                items: authorized.items,
-                models: authorized.models,
-                refreshed_at: now_millis(),
-            },
-        );
-    }
-
-    /// The public Prime Inference ids the resolved catalog serves (the
-    /// live-or-offline snapshot): the private-authorization fetch skips
-    /// these and reports only the account's private entitlements.
-    fn public_prime_inference_ids(&self) -> HashSet<String> {
-        self.models
-            .iter()
-            .filter(|model| {
-                model.provider == PRIME_INFERENCE_PROVIDER_ID
-                    && !is_private_prime_inference_model(model)
-            })
-            .map(|model| model.id.clone())
-            .collect()
-    }
-
-    fn clear_private_authorization(&mut self) {
-        self.authorized_private_ids.clear();
-        self.authorized_private_models.clear();
-        self.authorized_team_id = None;
-        self.load_models();
-    }
-
-    fn is_authorized_private_model(&self, model: &Model) -> bool {
-        self.explicit_private_ids.contains(&model.id)
-            || self.authorized_private_ids.contains(&model.id)
-    }
-
-    /// `assumeAuthConfigured` validates an explicit stale-provider selection.
-    pub async fn can_use_model(&mut self, model: &Model, assume_auth_configured: bool) -> bool {
-        if assume_auth_configured {
-            return !is_private_prime_inference_model(model)
-                || self.is_authorized_private_model(model);
-        }
-        if !self.has_configured_auth(model) {
-            return false;
-        }
-        if !is_private_prime_inference_model(model) {
-            return true;
-        }
-        let available = self.refresh_available_models().await;
-        available
-            .iter()
-            .any(|candidate| candidate.provider == model.provider && candidate.id == model.id)
+        (self.get_available().into_iter().cloned().collect(), report)
     }
 
     /// Resolve request auth: API key + merged headers for a model.
@@ -830,6 +635,51 @@ impl ModelRegistry {
                     }
                 }
             }
+        }
+        // A failed OAuth refresh with nothing else to serve: fail with the re-login sentence.
+        if let (None, Some(failure)) = (&api_key, &stored.refresh_failure) {
+            return ResolvedRequestAuth {
+                ok: false,
+                error: Some(failure.to_string()),
+                ..Default::default()
+            };
+        }
+        // TS `getApiKeyAndHeaders` resolves the xAI request model per call
+        // from the lookup's own result (v0.9.8 model-registry.ts:1604-1619):
+        // the subscription shape only when the stored OAuth credential
+        // serves THIS call, the configured API-key shape otherwise — a
+        // failed refresh that falls back to the configured key never sends
+        // that key on the subscription request shape, and no key at all
+        // fails the call instead of streaming keyless. Other providers
+        // keep the caller's model.
+        let mut request_model = None;
+        let mut xai_subscription_serving = false;
+        if model.provider == crate::auth::XAI_PROVIDER_ID {
+            if api_key.is_none() {
+                return ResolvedRequestAuth {
+                    ok: false,
+                    error: Some(
+                        "No usable xAI credential. Use /login and select an xAI entry to sign in again or configure an API key."
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                };
+            }
+            let configured = self
+                .xai_model_sources
+                .get(&model.id)
+                .cloned()
+                .unwrap_or_else(|| model.clone());
+            xai_subscription_serving = stored.credential_type == Some("oauth")
+                && matches!(
+                    &stored.source_token,
+                    Some(token) if token.source == crate::auth::types::AuthSource::Stored
+                );
+            request_model = Some(if xai_subscription_serving {
+                xai_subscription_model(&configured)
+            } else {
+                configured
+            });
         }
         let provider_headers = provider_config
             .as_ref()
@@ -868,19 +718,33 @@ impl ModelRegistry {
         if let Some(request_headers) = request_headers {
             headers.extend(request_headers.clone());
         }
+        if xai_subscription_serving {
+            // TS refuses a custom Authorization header on the subscription
+            // shape (model-registry.ts:1653-1657): only the bearer of the
+            // serving credential may ride the request.
+            if let Some(bearer) = api_key.as_deref().map(|key| format!("Bearer {key}")) {
+                if headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization") && *value != bearer
+                }) {
+                    return ResolvedRequestAuth {
+                        ok: false,
+                        error: Some(
+                            "Grok subscription cannot use a custom Authorization header. Remove the header or use /login and select the xAI API-key entry."
+                                .to_string(),
+                        ),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
         ResolvedRequestAuth {
             ok: true,
             api_key,
             headers: (!headers.is_empty()).then_some(headers),
             error: None,
+            request_model,
         }
     }
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
 }
 
 #[cfg(test)]

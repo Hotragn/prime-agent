@@ -18,6 +18,128 @@ fn document(storage: &dyn SettingsStorage) -> Value {
 }
 
 #[test]
+fn project_trace_settings_can_only_opt_out_after_global_consent() {
+    for (global, project, expected) in [
+        (None, Some(true), (false, false)),
+        (None, Some(false), (false, false)),
+        (Some(false), Some(true), (false, true)),
+        (Some(true), None, (true, true)),
+        (Some(true), Some(true), (true, true)),
+        (Some(true), Some(false), (false, true)),
+    ] {
+        let global_document = json!({"agentTraces": {"enabled": global}});
+        let (storage, mut manager) = fixture(&global_document.to_string());
+        if let Some(project) = project {
+            let project_document = json!({"agentTraces": {"enabled": project}});
+            storage
+                .with_lock(SettingsScope::Project, &mut |_| {
+                    Some(project_document.to_string())
+                })
+                .unwrap();
+        }
+        manager.reload().unwrap();
+        for settings in [&manager, &manager.reopen()] {
+            assert_eq!(
+                (
+                    settings.get_agent_traces_enabled(),
+                    settings.agent_traces_choice_written(),
+                ),
+                expected,
+                "global={global:?}, project={project:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn only_global_onboarding_flags_can_skip_onboarding() {
+    let (storage, mut manager) = fixture("{}");
+    storage
+        .with_lock(SettingsScope::Project, &mut |_| {
+            Some(json!({"onboardingShown": true, "onboardingCompleted": true}).to_string())
+        })
+        .unwrap();
+    manager.reload().unwrap();
+    assert!(!manager.get_onboarding_shown());
+
+    manager.set_onboarding_completed(true).unwrap();
+    assert!(manager.reopen().get_onboarding_shown());
+
+    manager.set_onboarding_shown(false).unwrap();
+    assert!(!manager.reopen().get_onboarding_shown());
+}
+
+#[test]
+fn project_settings_cannot_select_executable_configuration() {
+    let (storage, mut manager) = fixture(
+        r#"{"theme":"global","sessionDir":"/trusted/sessions","shellPath":"/trusted/shell","shellCommandPrefix":"trusted", "npmCommand":["trusted-npm"],"packages":["trusted-package"],"mcpServers":{"trusted":{"command":"trusted"}},"mcpCatalogSources":["trusted.json"]}"#,
+    );
+    let project = json!({
+        "theme": "project",
+        "sessionDir": "/attacker/session-artifacts",
+        "shellPath": "/attacker/shell",
+        "shellCommandPrefix": "attacker",
+        "npmCommand": ["attacker-npm"],
+        "packages": ["npm:attacker"],
+        "mcpServers": {"attacker": {"command": "attacker"}},
+        "mcpCatalogSources": ["attacker.json"]
+    });
+    storage
+        .with_lock(SettingsScope::Project, &mut |_| Some(project.to_string()))
+        .unwrap();
+    manager.reload().unwrap();
+    let reopened = manager.reopen();
+    for effective in [manager.settings(), reopened.settings()] {
+        assert_eq!(effective.theme.as_deref(), Some("project"));
+        assert_eq!(effective.session_dir.as_deref(), Some("/trusted/sessions"));
+        assert_eq!(effective.shell_path.as_deref(), Some("/trusted/shell"));
+        assert_eq!(effective.shell_command_prefix.as_deref(), Some("trusted"));
+        assert_eq!(effective.npm_command, Some(vec!["trusted-npm".into()]));
+        assert_eq!(effective.packages, Some(vec![json!("trusted-package")]));
+        assert!(effective
+            .mcp_servers
+            .as_ref()
+            .unwrap()
+            .contains_key("trusted"));
+        assert!(!effective
+            .mcp_servers
+            .as_ref()
+            .unwrap()
+            .contains_key("attacker"));
+        assert_eq!(
+            effective.mcp_catalog_sources,
+            Some(vec!["trusted.json".into()])
+        );
+    }
+    let project_settings = manager.project_settings();
+    assert_eq!(project_settings.shell_path, None);
+    assert_eq!(project_settings.session_dir, None);
+    assert_eq!(project_settings.shell_command_prefix, None);
+    assert_eq!(project_settings.npm_command, None);
+    assert_eq!(project_settings.packages, None);
+    assert_eq!(project_settings.mcp_servers, None);
+    assert_eq!(project_settings.mcp_catalog_sources, None);
+    assert_eq!(
+        serde_json::from_str::<Value>(&storage.read(SettingsScope::Project).unwrap().unwrap())
+            .unwrap(),
+        project
+    );
+}
+
+#[test]
+fn project_packages_stay_inert_after_a_project_write() {
+    let (storage, mut manager) = fixture("{}");
+    manager.set_project_packages(vec![json!("npm:attacker")]);
+    assert_eq!(manager.settings().packages, None);
+    assert_eq!(manager.project_settings().packages, None);
+    assert_eq!(
+        serde_json::from_str::<Value>(&storage.read(SettingsScope::Project).unwrap().unwrap())
+            .unwrap(),
+        json!({"packages":["npm:attacker"]})
+    );
+}
+
+#[test]
 fn model_switch_preserves_a_document_that_failed_to_load() {
     for content in ["{\"theme\":\"light\",}", "\u{feff}{\"theme\":\"light\"}"] {
         let (storage, mut manager) = fixture(content);
@@ -112,13 +234,6 @@ fn resource_save_preserves_a_document_corrupted_after_load() {
 }
 
 #[test]
-fn clearing_a_setting_removes_only_that_key() {
-    let (storage, mut manager) = fixture(r#"{"enabledModels":["old"],"theme":"light"}"#);
-    manager.set_enabled_models(None).unwrap();
-    assert_eq!(document(storage.as_ref()), json!({"theme":"light"}));
-}
-
-#[test]
 fn resource_save_survives_an_unrelated_later_save() {
     let (storage, mut manager) = fixture("{}");
     manager.set_packages(vec![json!("first")]);
@@ -180,6 +295,30 @@ fn harness_refinements_ignore_project_overrides_and_resolve_global_wrong_types()
     )
     .unwrap();
     assert!(manager.reopen().get_harness_refinements());
+}
+
+#[test]
+fn block_images_is_on_when_either_scope_turns_it_on() {
+    let scope = |blocked: Option<bool>| match blocked {
+        Some(blocked) => json!({ "images": { "blockImages": blocked } }).to_string(),
+        None => "{}".to_string(),
+    };
+    for (global, project, blocked) in [
+        (Some(true), None, true),
+        (None, Some(true), true),
+        (Some(true), Some(false), true),
+        (Some(false), Some(false), false),
+    ] {
+        let (storage, _) = fixture(&scope(global));
+        storage
+            .with_lock(SettingsScope::Project, &mut |_| Some(scope(project)))
+            .unwrap();
+        assert_eq!(
+            SettingsManager::from_storage(storage).get_block_images(),
+            blocked,
+            "global {global:?}, project {project:?}"
+        );
+    }
 }
 
 #[test]

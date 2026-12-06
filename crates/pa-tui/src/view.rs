@@ -50,6 +50,48 @@ impl Default for ShareLoader {
     }
 }
 
+/// A panel that owns the frame (in place of the editor dock) while it is open.
+pub(crate) enum Overlay {
+    /// The onboarding splash: covers the whole pane while its own input loop drives it.
+    Onboarding(crate::onboarding::OnboardingScreen),
+    /// The `/model` picker.
+    ModelPicker(crate::model_picker::ModelPicker),
+    /// The `/effort` inline picker (TS `ThinkingSelectorComponent` seam).
+    ChoicePicker(crate::choice_picker::ChoicePicker),
+    /// The `/mcp` connections view.
+    Mcp(crate::mcp_view::McpView),
+    /// The machines page: every library machine, with the runs nested under it — the activity
+    /// dock's factory group's destination.
+    Library(crate::factory_view::LibraryView),
+    /// A run page, over the machines page it was opened from: its close returns to that page (a
+    /// rebind drops the page underneath).
+    Factory {
+        run: crate::factory_view::FactoryView,
+        page: Option<Box<crate::factory_view::LibraryView>>,
+    },
+    /// The `/heartbeats` inline management view (TS `HeartbeatManagerComponent`).
+    Heartbeats(crate::heartbeats_picker::HeartbeatsPicker),
+    Goal(crate::goal_surface::GoalPanel),
+    Bash(crate::bash_view::BashView),
+    /// The read-only info panel (operator directive 2026-09-26: the `/context`-family displays
+    /// dock instead of flooding the transcript).
+    Info(crate::info_panel::InfoPanel),
+    Tree(crate::tree_selector::TreeSelector),
+    Fork(crate::user_message_selector::UserMessageSelector),
+    /// A `/share` upload in flight.
+    ShareLoader(ShareLoader),
+    /// A yes/no question and the action its `Yes` runs.
+    Confirm {
+        panel: crate::confirm::ConfirmPanel,
+        pending: crate::session_ui::PendingConfirm,
+    },
+    ProviderAuth(crate::provider_auth::ProviderAuthSelector),
+    AuthPanel(crate::auth_panel::AuthPanel),
+    /// The `/reload` progress box.
+    Reload(String),
+    Settings(crate::settings_menu::SettingsMenu),
+}
+
 pub struct AgentView {
     pub theme: Theme,
     /// The chat markdown fenced-code indent (`markdown.codeBlockIndent`;
@@ -78,35 +120,11 @@ pub struct AgentView {
     /// When the current working loader started (elapsed label).
     pub working_since: Option<std::time::Instant>,
     pub retry: Option<crate::chat::RetryState>,
-    pub onboarding: Option<crate::onboarding::OnboardingScreen>,
-    pub model_picker: Option<crate::model_picker::ModelPicker>,
-    pub tree_selector: Option<crate::tree_selector::TreeSelector>,
-    pub confirm: Option<crate::confirm::ConfirmPanel>,
-    pub provider_auth: Option<crate::provider_auth::ProviderAuthSelector>,
-    pub auth_panel: Option<crate::auth_panel::AuthPanel>,
-    pub fork_selector: Option<crate::user_message_selector::UserMessageSelector>,
-    /// The `/effort` inline picker (TS
-    /// `ThinkingSelectorComponent` seam): while set, it owns the whole frame
-    /// like the model picker.
-    pub(crate) choice_picker: Option<crate::choice_picker::ChoicePicker>,
-    pub mcp_view: Option<crate::mcp_view::McpView>,
-    /// The factory page: while set, it owns the editor dock like the
-    /// inline pickers (one panel per live factory run) — the activity
-    /// dock's factory group's destination.
-    pub factory_view: Option<crate::factory_view::FactoryView>,
-    /// The `/heartbeats` inline management view (TS
-    /// `HeartbeatManagerComponent`, inline-picker style): while set, it
-    /// owns the editor dock like the `/model` and `/effort` pickers.
-    pub heartbeats_picker: Option<crate::heartbeats_picker::HeartbeatsPicker>,
-    pub goal_panel: Option<crate::goal_surface::GoalPanel>,
-    pub bash_view: Option<crate::bash_view::BashView>,
-    pub share_loader: Option<ShareLoader>,
-    pub reload_box: Option<String>,
+    /// The one panel that owns the frame while open; `None` is the bare editor dock. One field holds
+    /// it, so two panels can never be open at once, and keys, render, paste, mouse and cursor all
+    /// dispatch on the same value.
+    pub(crate) overlay: Option<Overlay>,
     pub side_pane: Option<crate::side_question::SideQuestionPane>,
-    pub settings_menu: Option<crate::settings_menu::SettingsMenu>,
-    /// The read-only info panel (operator directive 2026-09-26: the
-    /// `/context`-family displays dock instead of flooding the transcript).
-    pub info_panel: Option<crate::info_panel::InfoPanel>,
     /// The `terminal.showImages` setting (default true): image blocks
     /// render metadata rows when set, `[Image: ...]` placeholders otherwise.
     pub show_images: bool,
@@ -116,6 +134,8 @@ pub struct AgentView {
     /// The brand splash never renders while set (operator ruling 2026-09-26, zero layout
     /// shift): an opening non-empty transcript suppresses it.
     pub splash_suppressed: bool,
+    /// An older history page is on its way: a marker row stands above the first entry.
+    pub(crate) older_history_loading: bool,
     pub(crate) scroll_top: usize,
     following: bool,
     /// The transcript-tail offset of the last composed frame: scroll
@@ -154,6 +174,8 @@ pub struct AgentView {
     /// Entries whose card a click flipped away from the level's
     /// tool-output expansion (see `view/expansion.rs`).
     toggled_cards: std::collections::BTreeSet<usize>,
+    /// Entries whose edit diff rows a click flipped away from the level's edit-diff expansion.
+    toggled_diffs: std::collections::BTreeSet<usize>,
     /// Per-assistant-entry markdown block caches: a streaming message re-renders every frame, so
     /// settled blocks replay from the cache. `RefCell` because the layout pass borrows immutably.
     md_caches:
@@ -215,62 +237,130 @@ impl AgentView {
     /// Agent messages, tool calls, bash executions, and shell completions
     /// render flush against each other.
     pub(super) fn is_compact_neighbor(entry: &ChatEntry) -> bool {
-        matches!(
-            entry,
-            ChatEntry::Tool(_)
-                | ChatEntry::AgentMessage(_)
-                | ChatEntry::ShellCompletion(_)
-                | ChatEntry::BashExecution(_)
-        )
+        entry.is_envelope_row() || matches!(entry, ChatEntry::BashExecution(_))
     }
 
-    /// One paste routed by the open overlay, the key dispatch's order:
-    /// the overlay's own input takes it, the input-less overlays consume
-    /// it, and the bare dock's editor takes it when nothing is open.
+    /// TS `precededByToolActivity`: the nearest entry before `index` that renders rows is
+    /// a compact neighbor.
+    pub(super) fn preceded_by_tool_activity(&self, index: usize) -> bool {
+        self.chat[..index]
+            .iter()
+            .rev()
+            .find(|entry| !Self::renders_nothing(entry))
+            .is_some_and(Self::is_compact_neighbor)
+    }
+
+    /// The entry paints at the transcript's top: no entry before it renders rows.
+    pub(super) fn paints_first(&self, index: usize) -> bool {
+        self.chat[..index]
+            .iter()
+            .rev()
+            .find(|entry| !Self::renders_nothing(entry))
+            .is_none()
+    }
+
+    /// A tool card with no rows (a bare `rlm.end_turn()` cell): the spacing rules look
+    /// through it as if it were absent.
+    pub(super) fn renders_nothing(entry: &ChatEntry) -> bool {
+        matches!(entry, ChatEntry::Tool(card) if crate::tool_card::renders_nothing(card))
+    }
+
+    /// One paste routed by the open overlay: the overlay's own input takes it, the input-less
+    /// overlays consume it, and the bare dock's editor takes it when nothing is open.
     /// Returns whether an overlay took or consumed the paste.
     pub fn route_paste(&mut self, text: &str) -> bool {
-        if let Some(picker) = self.model_picker.as_mut() {
-            picker.paste(text);
-            return true;
+        match self.overlay.as_mut() {
+            None => false,
+            Some(Overlay::ModelPicker(picker)) => {
+                picker.paste(text);
+                true
+            }
+            Some(Overlay::ChoicePicker(picker)) => {
+                picker.paste(text);
+                true
+            }
+            Some(Overlay::Mcp(mcp)) => {
+                mcp.paste(text);
+                true
+            }
+            Some(Overlay::Tree(selector)) => {
+                selector.paste(text);
+                true
+            }
+            Some(Overlay::ProviderAuth(auth)) => {
+                auth.paste(text);
+                true
+            }
+            Some(Overlay::Settings(menu)) => {
+                menu.paste(text);
+                true
+            }
+            // The auth panel's mounted input takes it: never the hidden editor, where a later
+            // Enter could submit the secret as a prompt.
+            Some(Overlay::AuthPanel(panel)) => {
+                panel.handle_paste(text);
+                true
+            }
+            // The input-less frame owners never leave a paste to the editor behind.
+            Some(
+                Overlay::Onboarding(_)
+                | Overlay::Library(_)
+                | Overlay::Factory { .. }
+                | Overlay::Heartbeats(_)
+                | Overlay::Bash(_)
+                | Overlay::Goal(_)
+                | Overlay::Info(_)
+                | Overlay::Fork(_)
+                | Overlay::Confirm { .. }
+                | Overlay::ShareLoader(_)
+                | Overlay::Reload(_),
+            ) => true,
         }
-        if let Some(picker) = self.choice_picker.as_mut() {
-            picker.paste(text);
-            return true;
+    }
+
+    /// The open run page, over the machines page or alone.
+    pub(crate) fn run_page(&self) -> Option<&crate::factory_view::FactoryView> {
+        match &self.overlay {
+            Some(Overlay::Factory { run, .. }) => Some(run),
+            _ => None,
         }
-        if let Some(mcp) = self.mcp_view.as_mut() {
-            mcp.paste(text);
-            return true;
+    }
+
+    pub(crate) fn run_page_mut(&mut self) -> Option<&mut crate::factory_view::FactoryView> {
+        match &mut self.overlay {
+            Some(Overlay::Factory { run, .. }) => Some(run),
+            _ => None,
         }
-        if let Some(selector) = self.tree_selector.as_mut() {
-            selector.paste(text);
-            return true;
+    }
+
+    /// The machines page: open, or under the run page opened from it (its folds keep landing
+    /// there, so the close returns to current rows).
+    pub(crate) fn machines_page(&self) -> Option<&crate::factory_view::LibraryView> {
+        match &self.overlay {
+            Some(Overlay::Library(page)) => Some(page),
+            Some(Overlay::Factory {
+                page: Some(page), ..
+            }) => Some(page),
+            _ => None,
         }
-        if let Some(auth) = self.provider_auth.as_mut() {
-            auth.paste(text);
-            return true;
+    }
+
+    pub(crate) fn machines_page_mut(&mut self) -> Option<&mut crate::factory_view::LibraryView> {
+        match &mut self.overlay {
+            Some(Overlay::Library(page)) => Some(page),
+            Some(Overlay::Factory {
+                page: Some(page), ..
+            }) => Some(page),
+            _ => None,
         }
-        if let Some(menu) = self.settings_menu.as_mut() {
-            menu.paste(text);
-            return true;
+    }
+
+    /// Close the open overlay when `is_kind` names it: an async settle (an upload, a reload, a
+    /// login flow, a rebind) closes only its own panel, never one the user opened since.
+    pub(crate) fn close_overlay_if(&mut self, is_kind: impl FnOnce(&Overlay) -> bool) {
+        if self.overlay.as_ref().is_some_and(is_kind) {
+            self.overlay = None;
         }
-        // The input-less frame owners (the key dispatch's same set): the
-        // heartbeats picker, the bash view, the read-only goal and info
-        // panels, the fork selector, the pending confirm, the share
-        // loader, the reload box, and the auth panel (its own channel
-        // drives it). None of them leaves a paste to the editor behind.
-        if self.heartbeats_picker.is_some()
-            || self.bash_view.is_some()
-            || self.goal_panel.is_some()
-            || self.info_panel.is_some()
-            || self.fork_selector.is_some()
-            || self.confirm.is_some()
-            || self.share_loader.is_some()
-            || self.reload_box.is_some()
-            || self.auth_panel.is_some()
-        {
-            return true;
-        }
-        false
     }
 
     #[must_use]
@@ -293,27 +383,12 @@ impl AgentView {
             pulse_frame: 0,
             working_since: None,
             retry: None,
-            onboarding: None,
-            model_picker: None,
-            tree_selector: None,
-            confirm: None,
-            provider_auth: None,
-            auth_panel: None,
-            fork_selector: None,
-            choice_picker: None,
-            mcp_view: None,
-            factory_view: None,
-            heartbeats_picker: None,
-            goal_panel: None,
-            bash_view: None,
-            share_loader: None,
-            reload_box: None,
+            overlay: None,
             side_pane: None,
-            settings_menu: None,
-            info_panel: None,
             show_images: true,
             show_hardware_cursor: false,
             splash_suppressed: false,
+            older_history_loading: false,
             scroll_top: 0,
             following: true,
             last_max_scroll: 0,
@@ -330,6 +405,7 @@ impl AgentView {
             sparse_enabled: true,
             sparse_entries: std::collections::BTreeSet::new(),
             toggled_cards: std::collections::BTreeSet::new(),
+            toggled_diffs: std::collections::BTreeSet::new(),
             md_caches: std::cell::RefCell::new(std::collections::HashMap::new()),
             layout_width: 0,
             layout_options: None,
@@ -379,6 +455,7 @@ impl AgentView {
         self.md_caches.borrow_mut().remove(&index);
         self.sparse_entries.remove(&index);
         self.toggled_cards.remove(&index);
+        self.toggled_diffs.remove(&index);
         self.entry_heights.pop();
         self.entry_layout.pop();
         self.chat.pop()
@@ -486,31 +563,107 @@ impl AgentView {
         };
         self.reanchor_paused_window_for_prepend();
         let cursor_spacing_before = self.prepend_cursor_spacing(0);
-        self.chat.splice(0..0, entries);
-        self.entry_layout
-            .splice(0..0, std::iter::repeat_n([None, None, None], count));
-        self.entry_heights
-            .splice(0..0, std::iter::repeat_n([None, None, None], count));
+        self.splice_chat(0..0, entries);
+        self.note_prepended_entries(count, seam_before, cursor_spacing_before);
+    }
+
+    /// Replace `range`, which lies below the viewport, with `entries`: a paused
+    /// viewport keeps its rows.
+    pub fn replace_entries(&mut self, range: std::ops::Range<usize>, entries: Vec<ChatEntry>) {
+        self.pending_handoff = None;
+        let width = self.layout_width;
+        // The entry after the range re-measures too: its spacing follows its neighbor.
+        let follower = usize::from(range.end < self.chat.len());
+        let rows = |view: &Self, from: usize, to: usize| -> usize {
+            (from..to)
+                .map(|index| view.count_entry_rows(index, width))
+                .sum()
+        };
+        let before = if width > 0 {
+            rows(self, range.start, range.end + follower)
+        } else {
+            0
+        };
+        let start = range.start;
+        let inserted = entries.len();
+        self.splice_chat(range, entries);
+        if width > 0 {
+            let after = rows(self, start, start + inserted + follower);
+            self.sparse_tail_delta(after as isize - before as isize, start);
+        }
+    }
+
+    /// Drop the first `count` entries, which lie above the viewport: the window
+    /// re-anchors to the tail, which they do not touch.
+    pub fn drop_leading_entries(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.pending_handoff = None;
+        self.reanchor_paused_window_for_prepend();
+        self.splice_chat(0..count, Vec::new());
+        self.note_dropped_entries(count);
+    }
+
+    /// Splice the chat and every per-entry cache keyed by its index.
+    fn splice_chat(&mut self, range: std::ops::Range<usize>, entries: Vec<ChatEntry>) {
+        let inserted = entries.len();
+        let removed = range.len();
+        let shift = |index: usize| -> Option<usize> {
+            if index < range.start {
+                Some(index)
+            } else if index < range.end {
+                None
+            } else {
+                Some(index - removed + inserted)
+            }
+        };
+        if let Some((index, rows)) = self.sparse_mutation {
+            self.sparse_mutation = shift(index).map(|index| (index, rows));
+        }
         {
             let mut caches = self.md_caches.borrow_mut();
             let shifted: std::collections::HashMap<usize, crate::markdown::MarkdownBlockCache> =
                 caches
                     .drain()
-                    .map(|(index, cache)| (index + count, cache))
+                    .filter_map(|(index, cache)| Some((shift(index)?, cache)))
                     .collect();
             *caches = shifted;
         }
         self.sparse_entries = self
             .sparse_entries
             .iter()
-            .map(|index| index + count)
+            .filter_map(|i| shift(*i))
             .collect();
         self.toggled_cards = self
             .toggled_cards
             .iter()
-            .map(|index| index + count)
+            .filter_map(|i| shift(*i))
             .collect();
-        self.note_prepended_entries(count, seam_before, cursor_spacing_before);
+        self.toggled_diffs = self
+            .toggled_diffs
+            .iter()
+            .filter_map(|i| shift(*i))
+            .collect();
+        self.entry_layout.splice(
+            range.clone(),
+            std::iter::repeat_n([None, None, None], inserted),
+        );
+        self.entry_heights.splice(
+            range.clone(),
+            std::iter::repeat_n([None, None, None], inserted),
+        );
+        self.chat.splice(range, entries);
+    }
+
+    /// The first and last chat entries the last frame showed.
+    pub(crate) fn visible_entries(&self) -> Option<(usize, usize)> {
+        let entries = self
+            .click
+            .window_sections
+            .iter()
+            .map(|section| section.entry);
+        Some((entries.clone().min()?, entries.max()?))
     }
 
     /// Drop the whole transcript and its cached layout (a fresh snapshot
@@ -520,12 +673,14 @@ impl AgentView {
         self.sparse_enabled = true;
         self.sparse_entries.clear();
         self.toggled_cards.clear();
+        self.toggled_diffs.clear();
         self.sparse_window = None;
         self.chat.clear();
         self.entry_layout.clear();
         self.entry_heights.clear();
         self.md_caches.borrow_mut().clear();
         self.pending_bash.clear();
+        self.older_history_loading = false;
     }
 
     /// Prepare an in-place mutation of one entry: capture its current
@@ -555,10 +710,7 @@ impl AgentView {
             *slot = [None, None, None];
         }
         for (offset, entry) in self.chat.iter().enumerate().skip(index + 1) {
-            if matches!(
-                entry,
-                ChatEntry::AgentMessage(_) | ChatEntry::ShellCompletion(_) | ChatEntry::Tool(_)
-            ) {
+            if entry.is_envelope_row() {
                 if let Some(slot) = self.entry_layout.get_mut(offset) {
                     *slot = [None, None, None];
                 }

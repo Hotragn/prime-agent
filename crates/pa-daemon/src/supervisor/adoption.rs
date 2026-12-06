@@ -7,7 +7,7 @@ use super::{
     anyhow, json, load_descriptors, response_failure, response_success, socket,
     worker_connect_deadline, Context, DaemonCommand, DaemonResponse, DaemonWorkerLifecycle,
     Duration, Ordering, Path, PathBuf, ResidentWorker, Result, Supervisor, Value,
-    WorkerRegistration,
+    WorkerRegistration, WorkerTransition,
 };
 
 /// An unobservable start identity does not prove that a live pid was recycled.
@@ -286,7 +286,7 @@ impl Supervisor {
                 }
                 // The adopted worker's session already exists (its create ran before the
                 // supervisor restart): routed client commands may reach it immediately.
-                resident.note_session_ready();
+                resident.transition(WorkerTransition::SessionReady);
             }
             (adopted, None)
         } else {
@@ -557,22 +557,39 @@ impl Supervisor {
             record.epoch
         ));
         drop(guard);
-        // Registration rebuilt the resident: refresh its roster entry from
-        // the live worker so the roster reflects the re-registered state.
-        self.refresh_roster_entry(&resident).await;
         // A worker that registers after the boot seed publishes its passive ledger family in
         // the background: TS reseeds on the worker's first roster snapshot, and this port's
         // workers push only their own summary, so the daemon walks the family here.
-        let family_root = {
-            let descriptor = resident.descriptor.lock().await;
-            descriptor
-                .session_file
-                .clone()
-                .or_else(|| descriptor.create_command.session_path.clone())
-        };
-        if let Some(root) = family_root {
-            self.spawn_roster_registration_seed(Path::new(&root));
+        if record.epoch == 1
+            && !resident
+                .roster_family_seed_owned_by_create
+                .load(Ordering::SeqCst)
+        {
+            let family_root = {
+                let descriptor = resident.descriptor.lock().await;
+                descriptor
+                    .session_file
+                    .clone()
+                    .or_else(|| descriptor.create_command.session_path.clone())
+            };
+            if let Some(root) = family_root {
+                self.spawn_roster_registration_seed(Path::new(&root));
+            }
         }
+        // Reports sent while no supervisor listened are lost (a restart, or a
+        // worker kept across an update that sends none): reconcile the
+        // family's shards with their transcripts, detached from the reply.
+        let usage_root = resident.descriptor.lock().await.session_file.clone();
+        if let Some(root) = usage_root {
+            let supervisor = Arc::clone(self);
+            drop(tokio::spawn(async move {
+                let moved = supervisor.reconcile_usage(Path::new(&root)).await;
+                supervisor.push_spend(&moved);
+            }));
+        }
+        // Registration rebuilt the resident: refresh its roster entry from
+        // the live worker so the roster reflects the re-registered state.
+        self.refresh_roster_entry(&resident).await;
         response_success(
             Some(command_id),
             type_name,
@@ -691,7 +708,7 @@ impl Supervisor {
         }
         // The self-registered worker's session already exists: routed
         // client commands may reach it immediately.
-        resident.note_session_ready();
+        resident.transition(WorkerTransition::SessionReady);
         self.registry.insert(Arc::clone(&resident)).await;
         self.spawn_monitor(
             Arc::clone(&resident),
@@ -707,7 +724,9 @@ impl Supervisor {
 
     /// Record one RLM child admission: the spawn edge in the daemon-owned
     /// ledger (durable topology) and the child's display file (hydration
-    /// metadata). No-op for top-level sessions.
+    /// metadata). No-op for top-level sessions. A parent without a session
+    /// file records no edge: nothing durable anchors one (TS v0.9.5
+    /// `recordRlmSubagentState`'s `parentSession.sessionFile` guard).
     pub(super) async fn record_rlm_child_admission(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -725,9 +744,13 @@ impl Supervisor {
         let Some(metadata) = runtime_metadata else {
             return Ok(());
         };
-        if metadata.get("kind").and_then(Value::as_str) != Some("subagent") {
-            return Ok(());
-        }
+        // A refine child records its edge too: the parent's spend folds its
+        // planning call, while every edge listing skips the flagged edge.
+        let refine_child = match metadata.get("kind").and_then(Value::as_str) {
+            Some("subagent") => false,
+            Some("refine") => true,
+            _ => return Ok(()),
+        };
         let child_id = metadata
             .get("rlmChildId")
             .and_then(Value::as_str)
@@ -737,10 +760,7 @@ impl Supervisor {
             .get("rlmDepth")
             .and_then(Value::as_u64)
             .unwrap_or(1) as u32;
-        let parent = metadata
-            .get("parentSessionFile")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("RLM child admission is missing parentSessionFile"))?;
+        let parent = metadata.get("parentSessionFile").and_then(Value::as_str);
         let child = summary
             .get("sessionFile")
             .and_then(Value::as_str)
@@ -764,18 +784,41 @@ impl Supervisor {
                 },
                 str::to_string,
             );
-        let ledger = self.rlm_spawn_ledger_for(None).await?;
-        ledger
-            .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
-                child_id: child_id.clone(),
-                parent: parent.to_string(),
-                child: child.to_string(),
-                depth,
-                name: session_name.clone(),
-            })
-            .inspect_err(|error| {
-                self.log_line(&format!("failed to append RLM ledger spawn: {error:#}"));
-            })?;
+        // A parent without a session file (a client-owned in-memory
+        // session, the ACP `--no-session` shape) has no ledger edge to
+        // anchor: the edge is skipped and the child still admits with
+        // its display entry. A parent with a session file keeps the hard
+        // append failure below.
+        match parent.filter(|parent| !parent.is_empty()) {
+            Some(parent) => {
+                let ledger = self.rlm_spawn_ledger_for(None).await?;
+                ledger
+                    .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
+                        child_id: child_id.clone(),
+                        parent: parent.to_string(),
+                        child: child.to_string(),
+                        depth,
+                        name: session_name.clone(),
+                        factory: metadata
+                            .get("factory")
+                            .and_then(|factory| serde_json::from_value(factory.clone()).ok()),
+                        decision_child: config
+                            .as_ref()
+                            .and_then(|config| config.get("decisionChild"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        refine_child,
+                    })
+                    .inspect_err(|error| {
+                        self.log_line(&format!("failed to append RLM ledger spawn: {error:#}"));
+                    })?;
+            }
+            None => {
+                self.log_line(&format!(
+                    "skipped RLM ledger spawn for {child_id}: the parent session has no session file"
+                ));
+            }
+        }
         let display = crate::rlm_ledger::RlmSubagentDisplayEntry {
             type_tag: "rlm_subagent".to_string(),
             child_id,

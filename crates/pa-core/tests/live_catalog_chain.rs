@@ -174,9 +174,7 @@ async fn refresh_lands_live_pricing_private_models_and_layer_a_entries() {
             .to_string(),
             None,
         ),
-        // Layer B (credentialed public Prime Inference).
-        common::ok_json(&pi.clone(), None),
-        // The private-authorization fetch.
+        // Layer B (the credentialed Prime Inference snapshot).
         common::ok_json(&pi, None),
     ])
     .await;
@@ -204,7 +202,7 @@ async fn refresh_lands_live_pricing_private_models_and_layer_a_entries() {
             .any(|model| model.id == "anthropic/live-only-model"),
         "live-only public entry"
     );
-    // The private entitlement, visible because the authorized set adopted it.
+    // The private route, served because the account's scoped snapshot carries it.
     let private = all
         .iter()
         .find(|model| model.id == "internal/glm-5.3-fast")
@@ -216,9 +214,9 @@ async fn refresh_lands_live_pricing_private_models_and_layer_a_entries() {
         .iter()
         .any(|model| model.id == "internal/glm-5.3-fast"));
 
-    // Exactly the three fetches (layer A, layer B, private lane).
+    // Exactly the two fetches (layer A, layer B): no second private lane.
     let requests = server.recorded_requests();
-    assert_eq!(requests.len(), 3, "got {}: {requests:#?}", requests.len());
+    assert_eq!(requests.len(), 2, "got {}: {requests:#?}", requests.len());
     // Layer A is unauthenticated.
     assert!(requests[0].contains("GET /catalog"));
     assert!(!requests[0].to_lowercase().contains("authorization:"));
@@ -300,12 +298,9 @@ async fn without_credentials_the_compiled_fallback_serves_unchanged() {
         .expect("compiled fallback model");
     assert_eq!(glm.cost.input.as_f64(), compiled_glm.cost.input.as_f64());
     assert!(!all.iter().any(|model| model.id == LAYER_A_PROBE_ID));
-    assert!(!all.iter().any(|model| model.id == "internal/glm-5.3-fast"));
-    assert!(all.iter().any(|model| model.id == "internal/glm-5.2-fast"));
-    assert!(!registry
-        .get_available()
+    assert!(!all
         .iter()
-        .any(|model| model.id == "internal/glm-5.2-fast"));
+        .any(pa_core::models::is_private_prime_inference_model));
 }
 
 #[tokio::test]
@@ -427,7 +422,6 @@ async fn session_model_restore_waits_out_a_slow_catalog_fetch() {
     let slow = std::time::Duration::from_millis(300);
     let server = common::MockServer::start_scripted(vec![
         common::Scripted::Delayed(common::ok_json(&layer_a, None), slow),
-        common::Scripted::Delayed(common::ok_json(&pi.clone(), None), slow),
         common::Scripted::Delayed(common::ok_json(&pi, None), slow),
     ])
     .await;
@@ -487,7 +481,6 @@ async fn session_model_restore_fast_path_never_fetches() {
     .to_string();
     let server = common::MockServer::start(vec![
         common::ok_json(&layer_a, None),
-        common::ok_json(&pi.clone(), None),
         common::ok_json(&pi, None),
     ])
     .await;
@@ -515,5 +508,124 @@ async fn session_model_restore_fast_path_never_fetches() {
         server.recorded_requests().len(),
         requests_after_warmup,
         "the fast path never fetches"
+    );
+}
+
+#[tokio::test]
+async fn force_refresh_catalog_bypasses_ttl_and_updates_registry() {
+    let agent_dir = tempfile::tempdir().unwrap();
+    let bundled_dir = tempfile::tempdir().unwrap();
+    let layer_a_v1 = json!({ "schemaVersion": 1, "models": [
+        layer_a_entry(LAYER_A_PROBE_ID, 1.25),
+    ]})
+    .to_string();
+    let layer_a_v2 = json!({ "schemaVersion": 1, "models": [
+        layer_a_entry("gpt-5.8-reloaded", 2.0),
+    ]})
+    .to_string();
+    let pi_v1 = pi_payload("z-ai/glm-5.3", 7.0);
+    let mut pi_v2_val: Value = serde_json::from_str(&pi_v1).unwrap();
+    pi_v2_val["data"].as_array_mut().unwrap().push(json!({
+        "id": "z-ai/glm-5.4",
+        "display_name": "GLM 5.4",
+        "pricing": { "input_usd_per_mtok": 1.5, "output_usd_per_mtok": 3.0 },
+        "specs": {
+            "context_window": 200_000, "max_output_tokens": 32_768,
+            "supports_reasoning": true,
+            "modalities": { "input": ["text"], "output": ["text"] },
+        },
+    }));
+    pi_v2_val["data"].as_array_mut().unwrap().push(json!({
+        "id": "internal/glm-5.4-fast",
+        "display_name": "GLM 5.4 Fast (internal)",
+        "pricing": { "input_usd_per_mtok": 1.5, "output_usd_per_mtok": 3.0 },
+        "specs": {
+            "context_window": 200_000, "max_output_tokens": 32_768,
+            "supports_reasoning": true,
+            "modalities": { "input": ["text"], "output": ["text"] },
+        },
+    }));
+    let pi_v2 = pi_v2_val.to_string();
+
+    let server = common::MockServer::start(vec![
+        // Warm-up (provider + scoped prime-inference snapshot)
+        common::ok_json(&layer_a_v1, None),
+        common::ok_json(&pi_v1, None),
+        // Force refresh (provider + scoped prime-inference snapshot with private route)
+        common::ok_json(&layer_a_v2, None),
+        common::ok_json(&pi_v2, None),
+        // Offline / failure on second force refresh
+        common::status(500, "Down"),
+        common::status(500, "Down"),
+    ])
+    .await;
+    install_mock_catalog(agent_dir.path(), bundled_dir.path(), &server);
+
+    let mut registry = ModelRegistry::create(
+        AuthStorage::in_memory_without_env(
+            &pa_core::auth::AuthStorageData(
+                json!({
+                    "prime-inference": {
+                        "type": "api_key",
+                        "key": "test-key",
+                        "primeTeam": { "teamId": "team-1", "name": "Test Team" }
+                    },
+                    "openai": { "type": "api_key", "key": "sk-openai-test" }
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            ),
+            Arc::new(NoOAuth),
+        ),
+        agent_dir.path().join("models.json"),
+    );
+    registry.refresh_available_models().await;
+    assert!(!registry
+        .get_available()
+        .iter()
+        .any(|m| m.id == "z-ai/glm-5.4"));
+    assert!(!registry
+        .get_rlm_searchable_models()
+        .iter()
+        .any(|m| m.id == "z-ai/glm-5.4"));
+
+    // Force-refresh bypasses both the 1-hour catalog TTL and the 5-minute private auth TTL.
+    let report = registry.force_refresh_catalog().await;
+    assert!(report.is_ok(), "force refresh must succeed: {report:?}");
+    assert!(registry
+        .get_available()
+        .iter()
+        .any(|m| m.id == "z-ai/glm-5.4"));
+    assert!(registry
+        .get_available()
+        .iter()
+        .any(|m| m.id == "gpt-5.8-reloaded"));
+    assert!(registry
+        .get_available()
+        .iter()
+        .any(|m| m.id == "internal/glm-5.4-fast"));
+    assert!(registry
+        .get_rlm_searchable_models()
+        .iter()
+        .any(|m| m.id == "z-ai/glm-5.4"));
+
+    // Offline failure keeps last-good models and surfaces a non-fatal warning.
+    let offline_report = registry.force_refresh_catalog().await;
+    assert!(!offline_report.is_ok());
+    assert!(offline_report.warning_note().is_some());
+    assert!(
+        registry
+            .get_available()
+            .iter()
+            .any(|m| m.id == "z-ai/glm-5.4"),
+        "last-good Prime Inference model kept when offline"
+    );
+    assert!(
+        registry
+            .get_available()
+            .iter()
+            .any(|m| m.id == "gpt-5.8-reloaded"),
+        "last-good provider model kept when offline"
     );
 }

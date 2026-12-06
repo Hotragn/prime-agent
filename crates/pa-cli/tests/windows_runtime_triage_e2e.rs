@@ -37,7 +37,7 @@
 //! everything else - the scripted engine, the headless TUI driver, the
 //! store reads - is platform-neutral product code.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -169,9 +169,9 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
         "15000",
     );
     command.env("PA_DAEMON_WORKER_CONNECT_TIMEOUT_MS", "90000");
-    // Die with this test binary on unix (the protocol teardown below is
+    // Die with this test binary on Linux (the protocol teardown below is
     // the exit path; this is the backstop for a failing test).
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     unsafe {
         command.pre_exec(move || {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -215,7 +215,6 @@ async fn wait_for_daemon(socket: &Path) {
 /// engine, the isolated session dir, no networked model, no onboarding.
 fn tui_options(socket: &Path, session_dir: &Path, script: &Path) -> InteractiveOptions {
     InteractiveOptions {
-        models: None,
         socket_path: socket.to_path_buf(),
         cwd: session_dir.to_path_buf(),
         model_catalog: Vec::new(),

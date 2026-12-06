@@ -86,12 +86,7 @@ async fn compact_suspends_and_resume_queue_clears() {
 
 /// The interrupt aborts the run AND delivers the parked queue right after the turn settles.
 #[tokio::test]
-// the faux registry is process-global: the guard must span the async flow
-#[allow(clippy::await_holding_lock)]
 async fn abort_and_send_queued_delivers_the_parked_queue_at_the_boundary() {
-    let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("pa-worker-abort-send-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = WorkerConfig {
@@ -114,10 +109,14 @@ async fn abort_and_send_queued_delivers_the_parked_queue_at_the_boundary() {
         })),
     };
     let worker = std::sync::Arc::new(Worker::new(config, None));
+    // The fixture's own dir, never /tmp, is the session's cwd: the kill
+    // switch above sits in the agent dir's global scope, and a
+    // project-scope settings file under a shared /tmp could otherwise
+    // override it and silently re-route these probes.
     let created = worker
         .dispatch(
             "create",
-            &json!({ "noSession": true, "cwd": "/tmp", "name": "abort-send" }),
+            &json!({ "noSession": true, "cwd": dir.to_string_lossy(), "name": "abort-send" }),
         )
         .await;
     assert!(created.success, "create failed: {created:?}");
@@ -273,11 +272,7 @@ async fn abort_and_send_queued_with_an_empty_queue_is_a_plain_abort() {
 
 /// The sanctioned divergence: the OLDEST queued follow-up starts the next turn after the settle.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // the faux registry is process-global: the guard must span the async flow
 async fn abort_and_send_queued_with_only_follow_ups_starts_the_oldest() {
-    let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("pa-worker-abort-fu-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = WorkerConfig {
@@ -641,7 +636,7 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
     );
     // Simulate the narrow settle gap: an earlier owned admission still
     // exists in the registry, but this different turn is now running.
-    worker.register_prompt_admission("stale-owned");
+    worker.register_prompt_admission("stale-owned", None);
     assert!(worker.prompt_admissions.commit("stale-owned"));
     let stale = worker
         .dispatch(
@@ -722,8 +717,7 @@ impl pa_ai::Provider for RequestProbe {
 /// The faux-script worker for the abort-and-send probes: a fresh created
 /// session whose first response holds for 60s (the streaming turn the
 /// abort cuts) and whose next turn answers `reply`, plus the signal for
-/// each provider request. The faux registry is process-global: hold
-/// `FAUX_TEST_LOCK` across the flow.
+/// each provider request.
 async fn held_turn_worker(
     active_session_id: &str,
     name: &str,
@@ -735,6 +729,17 @@ async fn held_turn_worker(
 ) {
     let dir = std::env::temp_dir().join(format!("pa-worker-abort-am-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    // The probes' transcript oracles read the parked message's delivered
+    // row; the default inbox route delivers a short notice with the
+    // message in the durable inbox instead (the message never parks), so
+    // this helper pins the direct route. The inbox route is covered by
+    // `agent_inbox_e2e`.
+    std::fs::create_dir_all(dir.join("agent")).unwrap();
+    std::fs::write(
+        dir.join("agent").join("settings.json"),
+        json!({ "agentInbox": { "enabled": false } }).to_string(),
+    )
+    .unwrap();
     let config = WorkerConfig {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),
@@ -848,12 +853,7 @@ async fn agent_message_transcript(worker: &Worker) -> (Option<Value>, Vec<String
 /// the aborted turn settles, then the parked row delivers as the next turn
 /// (TS's ctrl+c must never strand agent mail behind the suspension).
 #[tokio::test]
-// the faux registry is process-global: the guard must span the async flow
-#[allow(clippy::await_holding_lock)]
 async fn abort_and_send_queued_delivers_the_parked_agent_message() {
-    let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (worker, dir, requested) =
         held_turn_worker("abort-am-session", "abort-am", "agent message reply").await;
     let mut subscription = worker.events.subscribe();
@@ -928,12 +928,7 @@ async fn abort_and_send_queued_delivers_the_parked_agent_message() {
 /// abort clears the suspension, the pump holds the delivery while the pause
 /// stands, and the pause release delivers the parked agent message.
 #[tokio::test]
-// the faux registry is process-global: the guard must span the async flow
-#[allow(clippy::await_holding_lock)]
 async fn abort_and_send_queued_under_a_held_pause_delivers_on_the_release() {
-    let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (worker, dir, requested) =
         held_turn_worker("abort-pause-session", "abort-pause", "agent message reply").await;
     start_in_flight_held_turn(

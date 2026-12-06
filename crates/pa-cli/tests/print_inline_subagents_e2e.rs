@@ -15,6 +15,8 @@
 //! full in-process tree — spawn, child reply turns, the #2270 quiescence
 //! wait, the depth gate, and the exit disposal.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// One isolated print run: a hermetic HOME + agent dir, the faux script
@@ -68,24 +70,48 @@ impl PrintLane {
         env_extra: &[(&str, &str)],
     ) -> (String, String, i32) {
         let bin = env!("CARGO_BIN_EXE_prime-agent");
-        // An explicitly selected kernel bypasses skill installation. Exercise
-        // the checkout's messaging and goal skills even in a fresh kernel venv.
+        // This test explicitly selects its interpreter, which supplies the
+        // checkout's skills without relying on the product's inherited env.
         let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
-        let mut python_paths = vec![skills.join("agent-message/src"), skills.join("goal/src")];
-        if let Some(existing) = std::env::var_os("PYTHONPATH") {
-            python_paths.extend(std::env::split_paths(&existing));
-        }
+        let python_paths = [skills.join("agent-message/src"), skills.join("goal/src")];
+        let python_path = std::env::join_paths(python_paths).expect("skill import paths");
+        #[cfg(unix)]
+        let wrapper = {
+            let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+            let wrapper = self.home.path().join("kernel-python-with-skills");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nexport PYTHONPATH={}\nexec {} \"$@\"\n",
+                    quote(&python_path.to_string_lossy()),
+                    quote(&kernel_python.to_string_lossy())
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            wrapper
+        };
+        #[cfg(windows)]
+        let wrapper = {
+            let wrapper = self.home.path().join("kernel-python-with-skills.cmd");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "@echo off\r\nset \"PYTHONPATH={}\"\r\n\"{}\" %*\r\n",
+                    python_path.to_string_lossy().replace('%', "%%"),
+                    kernel_python.to_string_lossy().replace('%', "%%")
+                ),
+            )
+            .unwrap();
+            wrapper
+        };
         let mut command = std::process::Command::new(bin);
         command
             .args(args)
             .env("HOME", self.home.path())
             .env("PRIME_AGENT_CODING_AGENT_DIR", &self.agent_dir)
             .env("PRIME_AGENT_FAUX_SCRIPT", script.to_string())
-            .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
-            .env(
-                "PYTHONPATH",
-                std::env::join_paths(python_paths).expect("skill import paths"),
-            )
+            .env("PRIME_AGENT_KERNEL_PYTHON", &wrapper)
             .env_remove("RLM_DEPTH")
             .env_remove("RLM_MAX_DEPTH")
             .env_remove("PRIME_AGENT_SESSION_DIR")
@@ -439,6 +465,198 @@ fn print_inline_subagents_enforce_the_depth_limit() {
     assert!(
         parent_text.contains("[child-exited: no-reply child:kid]"),
         "the parent read the no-reply notice: {parent_text}"
+    );
+}
+
+/// A factory state's child in print mode: the spawn's run tag carries the
+/// state's output contract, so the inline child's `rlm.factory.emit`
+/// checks the value and writes the accepted outputs beside its session
+/// file, where the factory executor reads them.
+#[test]
+fn print_inline_factory_child_emits_through_its_contract() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let spawn = "from rlm import _spawn\n\
+        h = await _spawn(\"write the line\", name=\"emitter\", \
+        factory={\"runId\": \"run-1\", \"specId\": \"spec\", \"stateId\": \"plan\"}, \
+        factory_contract={\"outputs\": [{\"name\": \"line\", \"type\": \"text\"}], \"records\": {}, \"inputs\": {\"topic\": \"tides\"}})\n\
+        print(\"SPAWNED\", h.rlm_child_id)";
+    let emit = "inputs = await rlm.factory.inputs()\n\
+        receipt = await rlm.factory.emit(line=\"about \" + inputs[\"topic\"])\n\
+        await agent_message.send(f\"EMITTED {receipt['accepted']} {receipt['missing']}\", receiver_role=\"parent\")";
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": spawn } },
+            ] },
+            "PARENT DONE",
+        ],
+        "repeatLastResponse": true,
+        "children": {
+            "emitter": { "responses": [
+                { "content": [
+                    { "type": "toolCall", "name": "ipython", "arguments": { "code": emit } },
+                ] },
+                "emitter finished",
+            ] },
+        },
+    });
+    let (stdout, stderr, code) = lane.run(&["-p", "run the state"], &script, &kernel, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+
+    let parent_file = lane.parent_session_file();
+    let parent_text = serde_json::to_string(&PrintLane::entries(&parent_file)).unwrap();
+    assert!(
+        parent_text.contains("EMITTED ['line'] []"),
+        "the child's emit was accepted: {parent_text}"
+    );
+    let parent_id = parent_file
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap();
+    let artifacts = lane.agent_dir.join("session-artifacts").join(parent_id);
+    let child_dirs: Vec<PathBuf> = std::fs::read_dir(&artifacts)
+        .expect("the child's session dir exists")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("sub-"))
+        })
+        .collect();
+    assert_eq!(child_dirs.len(), 1, "one child session dir: {child_dirs:?}");
+    let outputs: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(child_dirs[0].join("factory-outputs.json")).expect("the outputs file"),
+    )
+    .unwrap();
+    assert_eq!(outputs, serde_json::json!({"line": "about tides"}));
+}
+
+/// A `--no-session` print run has no session files, so the factory child's
+/// accepted outputs land in the child's own directory, the spawn handle's
+/// `session_dir` the executor reads.
+#[test]
+fn print_no_session_factory_child_emits_into_its_session_dir() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let spawn = "from rlm import _spawn\n\
+        h = await _spawn(\"write the line\", name=\"emitter\", \
+        factory={\"runId\": \"run-1\", \"specId\": \"spec\", \"stateId\": \"plan\"}, \
+        factory_contract={\"outputs\": [{\"name\": \"line\", \"type\": \"text\"}], \"records\": {}, \"inputs\": {}})\n\
+        open(\"spawned.txt\", \"w\").write(str(h.session_dir))";
+    let emit = "try:\n\
+        \x20   receipt = await rlm.factory.emit(line=\"no session\")\n\
+        \x20   result = f\"EMITTED {receipt['accepted']} {receipt['missing']}\"\n\
+        except Exception as error:\n\
+        \x20   result = f\"EMIT FAILED: {error}\"\n\
+        open(\"emitted.txt\", \"w\").write(result)";
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": spawn } },
+            ] },
+            "PARENT DONE",
+        ],
+        "repeatLastResponse": true,
+        "children": {
+            "emitter": { "responses": [
+                { "content": [
+                    { "type": "toolCall", "name": "ipython", "arguments": { "code": emit } },
+                ] },
+                "emitter finished",
+            ] },
+        },
+    });
+    let (stdout, stderr, code) = lane.run(
+        &["-p", "--no-session", "run the state"],
+        &script,
+        &kernel,
+        &[],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+
+    let emitted = std::fs::read_to_string(lane.home.path().join("emitted.txt"))
+        .expect("the child ran its emit cell");
+    assert_eq!(emitted, "EMITTED ['line'] []");
+    let child_dir = PathBuf::from(
+        std::fs::read_to_string(lane.home.path().join("spawned.txt"))
+            .expect("the parent recorded the child's session dir"),
+    );
+    let outputs: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(child_dir.join("factory-outputs.json")).expect("the outputs file"),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&child_dir).unwrap();
+    assert_eq!(outputs, serde_json::json!({"line": "no session"}));
+}
+
+/// A settled factory child's collect reports its task work idle: the inline
+/// settle already waits out background bash, so the executor need not pause
+/// the run as unverified. An ordinary child carries no task-activity flag.
+#[test]
+fn print_inline_collect_reports_a_settled_factory_child_idle() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let cell = "from rlm import _spawn\n\
+        f = await _spawn(\"finish the state\", name=\"stater\", \
+        factory={\"runId\": \"run-1\", \"specId\": \"spec\", \"stateId\": \"plan\"})\n\
+        p = await rlm.spawn(\"finish the task\", name=\"plain\")\n\
+        done = await rlm.collect([f, p], timeout_ms=60000)\n\
+        print(\"TASK_BUSY\", [(r.settled, r.factory_task_busy) for r in done])";
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": cell } },
+            ] },
+            "PARENT DONE",
+        ],
+        "repeatLastResponse": true,
+        "children": {
+            "stater": { "responses": ["state finished"] },
+            "plain": { "responses": ["task finished"] },
+        },
+    });
+    let (stdout, stderr, code) = lane.run(&["-p", "collect the children"], &script, &kernel, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let parent_text =
+        serde_json::to_string(&PrintLane::entries(&lane.parent_session_file())).unwrap();
+    assert!(
+        parent_text.contains("TASK_BUSY [(True, False), (True, None)]"),
+        "the settled factory child reads idle and the plain child carries no flag: {parent_text}"
+    );
+}
+
+/// A print session's children live in its own process, so its factory runs
+/// end with it: resuming a run this process did not start refuses and names
+/// the daemon path.
+#[test]
+fn print_factory_resume_refuses_a_run_this_process_did_not_start() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    std::fs::write(
+        lane.agent_dir.join("settings.json"),
+        r#"{"factory": {"enabled": true}}"#,
+    )
+    .unwrap();
+    let cell = "try:\n    await rlm.factory.resume(\"run-from-an-earlier-process\")\n\
+        except ValueError as error:\n    print(\"REFUSED\", error)";
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": cell } },
+            ] },
+            "PARENT DONE",
+        ],
+        "repeatLastResponse": true,
+    });
+    let (stdout, stderr, code) = lane.run(&["-p", "resume the run"], &script, &kernel, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let parent_text =
+        serde_json::to_string(&PrintLane::entries(&lane.parent_session_file())).unwrap();
+    assert!(
+        parent_text.contains("REFUSED") && parent_text.contains("run machines under the daemon"),
+        "the print host refuses the resume and names the daemon: {parent_text}"
     );
 }
 
@@ -1103,5 +1321,153 @@ Path("cancel-child-finished").write_text("unexpected")
     assert!(
         !pa_core::platform::pid_exists(child_pid),
         "cancelled child's Python process {child_pid} outlived the print run"
+    );
+}
+
+/// The injected `[bash-done]` row in one session file's entries (the
+/// `async_bash_completion` custom row the completion handler steers).
+fn bash_done_row(entries: &[serde_json::Value]) -> serde_json::Value {
+    entries
+        .iter()
+        .find(|entry| {
+            entry.get("type").and_then(|t| t.as_str()) == Some("custom_message")
+                && entry.get("customType").and_then(|t| t.as_str()) == Some("async_bash_completion")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("the [bash-done] completion row: {entries:?}"))
+}
+
+/// The root print session wakes on a background `bash()` completion
+/// (audit #3; TS registers `bash.completed` in every mode): turn 1
+/// starts a detached command and ends, the run stays open (the
+/// quiescence predicate counts live background bash), and the
+/// completion row steers onto the agent and runs as the second turn.
+#[test]
+fn print_root_wakes_on_a_background_bash_completion() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython",
+                  "arguments": { "code": "h = bash(\"sleep 3; echo BG_DONE\")\nprint(\"STARTED\", h.pid)" } },
+            ] },
+            "WAITING",
+            { "content": [
+                { "type": "toolCall", "name": "ipython",
+                  "arguments": { "code": "print(\"WOKEN\", \"BG_DONE\" in h.output())" } },
+            ] },
+            "COMPLETED WOKEN",
+        ],
+        "repeatLastResponse": true,
+    });
+    let (stdout, stderr, code) = lane.run(
+        &["-p", "run the long command in the background"],
+        &script,
+        &kernel,
+        &[],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    assert_eq!(
+        stdout.trim_end(),
+        "COMPLETED WOKEN",
+        "the completion row ran as the second turn, not the pre-completion \"WAITING\" answer"
+    );
+
+    // The injected row is durable in the session transcript.
+    let entries = PrintLane::entries(&lane.parent_session_file());
+    let row = bash_done_row(&entries);
+    assert_eq!(
+        row.pointer("/details/exitCode")
+            .and_then(serde_json::Value::as_i64),
+        Some(0),
+        "the row carries the finished exit code: {row}"
+    );
+}
+
+/// A spawned child's own background `bash()` holds the print run open
+/// (TS `child.isSessionActive` includes the kernel's background work):
+/// the child's completion row wakes its driver, the reply turn runs,
+/// and the parent answers with the combined text before it exits.
+#[test]
+fn print_inline_child_wakes_on_a_background_bash_completion() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython",
+                  "arguments": { "code": "kid = await rlm.spawn(\"run the background task\", name=\"bgkid\")\nprint(\"KID\", kid.rlm_child_id)" } },
+            ] },
+            "WAITING",
+            "COMBINED KID-BG-RESULT",
+        ],
+        "repeatLastResponse": true,
+        "children": {
+            "bgkid": { "responses": [
+                { "content": [
+                    { "type": "toolCall", "name": "ipython",
+                      "arguments": { "code": "h = bash(\"sleep 3; echo KID_BG\")\nprint(\"KID STARTED\")" } },
+                ] },
+                "kid waiting",
+                { "content": [
+                    { "type": "toolCall", "name": "ipython",
+                      "arguments": { "code": "await agent_message.send(\"KID-BG-RESULT\", receiver_role=\"parent\")\nprint(\"KID WOKEN\", \"KID_BG\" in h.output())" } },
+                ] },
+                "kid finished",
+            ] },
+        },
+    });
+    let (stdout, stderr, code) = lane.run(
+        &["-p", "delegate the background work"],
+        &script,
+        &kernel,
+        &[],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    assert_eq!(
+        stdout.trim_end(),
+        "COMBINED KID-BG-RESULT",
+        "the child's completion woke its driver and the reply drained before the exit"
+    );
+
+    // The reply the woken child sent is durable in the parent's
+    // transcript (on a base tree the parent's "combined" turn runs over
+    // the no-reply notice instead).
+    let parent_file = lane.parent_session_file();
+    let parent_text = serde_json::to_string(&PrintLane::entries(&parent_file)).unwrap();
+    assert!(
+        parent_text.contains("KID-BG-RESULT"),
+        "the woken child's reply reached the parent: {parent_text}"
+    );
+    let parent_id = Path::new(&parent_file)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("the parent session id")
+        .to_string();
+    let artifacts = lane.agent_dir.join("session-artifacts").join(&parent_id);
+    let child_dirs: Vec<PathBuf> = std::fs::read_dir(&artifacts)
+        .expect("the child's session dir exists")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("sub-"))
+        })
+        .collect();
+    assert_eq!(child_dirs.len(), 1, "one child session dir: {child_dirs:?}");
+    let kid_file: Vec<PathBuf> = std::fs::read_dir(&child_dirs[0])
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    let row = bash_done_row(&PrintLane::entries(&kid_file[0]));
+    assert_eq!(
+        row.pointer("/details/exitCode")
+            .and_then(serde_json::Value::as_i64),
+        Some(0),
+        "the child's row carries the finished exit code: {row}"
     );
 }

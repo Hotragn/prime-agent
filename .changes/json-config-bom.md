@@ -1,0 +1,1 @@
+- Fixed settings.json, auth.json and models.json failing to load when saved with a UTF-8 byte-order mark (as Windows Notepad does).

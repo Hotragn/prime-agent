@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 /// Reverse-domain namespace for every prime-agent `_meta` payload.
 pub const PRIME_AGENT_META_NAMESPACE: &str = "ai.primeintellect.prime-agent";
 
+/// Verifiers semantic-edges `_meta` key (`verifiers.v1.semantic.ACP_SEMANTIC_EDGES_METADATA_KEY`).
+pub use pa_core::session_engine::semantic_edges::ACP_SEMANTIC_EDGES_METADATA_KEY;
+
 /// A client-requested cwd that differs from the agent's actual startup cwd.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrimeAgentCwdMeta {
@@ -16,12 +19,17 @@ pub struct PrimeAgentCwdMeta {
     pub actual: String,
 }
 
-/// Observed subagent and autonomous-continuation counts at a completion point.
+/// Observed subagent, autonomous-continuation, and background-bash-job
+/// counts at a completion point.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrimeAgentQuiescenceMeta {
     pub outstanding_subagents: u64,
     pub remaining_autonomous_continuations: u64,
+    /// Live background `bash()` handles plus completed jobs whose
+    /// `[bash-done]` wake is still pending delivery: the work the bash
+    /// lane will still wake the session for.
+    pub outstanding_background_jobs: u64,
 }
 
 /// Producer-side ordering of an update inside its prompt turn.
@@ -247,6 +255,15 @@ pub fn prime_agent_meta(payload: &PrimeAgentSessionMeta) -> Value {
     json!({ PRIME_AGENT_META_NAMESPACE: payload })
 }
 
+/// Build the `_meta` envelope carrying Verifiers semantic edges when at least
+/// one edge has been recorded. Returns `None` for an empty edge set so empty
+/// responses stay minimal.
+pub fn semantic_edges_meta(
+    edge_set: &pa_core::session_engine::semantic_edges::SemanticEdgeSet,
+) -> Option<Value> {
+    (!edge_set.is_empty()).then(|| json!({ ACP_SEMANTIC_EDGES_METADATA_KEY: edge_set }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,14 +352,46 @@ mod tests {
     fn quiescence_serializes_camel_case() {
         let wrapped = prime_agent_meta(&PrimeAgentSessionMeta {
             quiescence: Some(PrimeAgentQuiescenceMeta {
-                outstanding_subagents: 0,
-                remaining_autonomous_continuations: 0,
+                outstanding_subagents: 1,
+                remaining_autonomous_continuations: 2,
+                outstanding_background_jobs: 3,
             }),
             ..Default::default()
         });
+        // Additive: the two TS fields keep their camelCase shape and the
+        // background-job count rides alongside.
         assert_eq!(
             wrapped[PRIME_AGENT_META_NAMESPACE]["quiescence"],
-            json!({ "outstandingSubagents": 0, "remainingAutonomousContinuations": 0 })
+            json!({
+                "outstandingSubagents": 1,
+                "remainingAutonomousContinuations": 2,
+                "outstandingBackgroundJobs": 3,
+            })
+        );
+    }
+
+    #[test]
+    fn semantic_edges_meta_omits_empty_and_wraps_non_empty() {
+        use pa_core::session_engine::semantic_edges::{SemanticEdge, SemanticEdgeSet};
+        assert_eq!(semantic_edges_meta(&SemanticEdgeSet::default()), None);
+        let set = SemanticEdgeSet {
+            edges: vec![SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "r2".to_string(),
+                edge_type: "continuation".to_string(),
+            }],
+        };
+        assert_eq!(
+            semantic_edges_meta(&set),
+            Some(json!({
+                "ai.prime.acp/semantic-edges-v1": {
+                    "edges": [{
+                        "source_request_id": "r1",
+                        "target_request_id": "r2",
+                        "type": "continuation",
+                    }]
+                }
+            }))
         );
     }
 }

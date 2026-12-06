@@ -38,12 +38,47 @@ struct RpcChild {
 
 impl RpcChild {
     fn spawn(args: &[&str], script: &Value) -> RpcChild {
-        Self::spawn_seeded(args, script, None)
+        Self::spawn_seeded(args, script, None, None)
+    }
+
+    /// Spawn with a live kernel Python: the background-bash lane needs a
+    /// real kernel behind the `ipython` tool.
+    fn spawn_kernel(args: &[&str], script: &Value) -> RpcChild {
+        Self::spawn_seeded(args, script, None, Some(Self::kernel_python()))
+    }
+
+    /// The kernel Python with prime-agent-runtime installed; a missing
+    /// kernel FAILS the lane loudly (the wake lane's proof).
+    fn kernel_python() -> std::path::PathBuf {
+        if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
+            let explicit = std::path::PathBuf::from(explicit);
+            assert!(
+                explicit.exists(),
+                "PA_E2E_KERNEL_PYTHON {} not found",
+                explicit.display()
+            );
+            return explicit;
+        }
+        let candidate = std::path::PathBuf::from(std::env::var("HOME").map_or_else(
+            |_| "/home/ubuntu/.prime/agent/kernel-venv/bin/python".to_string(),
+            |home| format!("{home}/.prime/agent/kernel-venv/bin/python"),
+        ));
+        assert!(
+            candidate.exists(),
+            "kernel python {} not found: set PA_E2E_KERNEL_PYTHON",
+            candidate.display()
+        );
+        candidate
     }
 
     /// Spawn with a seeded `models.json`: the faux provider needs its
     /// provider entry + key to pass the registry's configured-auth gate.
-    fn spawn_seeded(args: &[&str], script: &Value, models: Option<Value>) -> RpcChild {
+    fn spawn_seeded(
+        args: &[&str],
+        script: &Value,
+        models: Option<Value>,
+        kernel_python: Option<std::path::PathBuf>,
+    ) -> RpcChild {
         let home = tempfile::TempDir::new().unwrap();
         if let Some(models) = models {
             let agent_dir = home.path().join("agent");
@@ -51,11 +86,18 @@ impl RpcChild {
             std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
         }
         let bin = env!("CARGO_BIN_EXE_prime-agent");
-        let mut child = Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .args(args)
             .env("HOME", home.path())
             .env("PRIME_AGENT_CODING_AGENT_DIR", home.path().join("agent"))
             .env("PRIME_AGENT_FAUX_SCRIPT", script.to_string())
+            .env_remove("RLM_DEPTH")
+            .env_remove("RLM_MAX_DEPTH");
+        if let Some(kernel) = kernel_python {
+            command.env("PRIME_AGENT_KERNEL_PYTHON", kernel);
+        }
+        let mut child = command
             .current_dir(home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -638,6 +680,7 @@ fn rpc_get_available_models_lists_the_catalog() {
                 }
             }
         })),
+        None,
     );
     let response = client.request(&json!({ "type": "get_available_models" }));
     assert_eq!(response["success"], true, "the response: {response}");
@@ -869,6 +912,47 @@ fn rpc_failed_replacement_restarts_the_queue_pump() {
     }
 }
 
+/// An idle RPC session wakes on a background `bash()` completion
+/// (audit #3; TS registers `bash.completed` in every mode): turn 1
+/// starts a detached command and settles, and the completion row runs
+/// as a second turn with no further client command driving it. The
+/// lane must survive a whole-session replacement (the listener serves
+/// the live engine's wake).
+#[test]
+fn rpc_idle_session_runs_a_turn_on_a_background_bash_completion() {
+    let mut client = RpcChild::spawn_kernel(
+        &["--mode", "rpc", "--no-session"],
+        &json!({
+            "responses": [
+                { "content": [
+                    { "type": "toolCall", "name": "ipython",
+                      "arguments": { "code": "h = bash(\"sleep 3; echo RPC_BG\")\nprint(\"STARTED\")" } },
+                ] },
+                "WAITING",
+                { "content": [
+                    { "type": "toolCall", "name": "ipython",
+                      "arguments": { "code": "print(\"WOKEN\", \"RPC_BG\" in h.output())" } },
+                ] },
+                "RPC WOKEN",
+            ],
+            "repeatLastResponse": true,
+        }),
+    );
+    // Replace the whole session BEFORE the background lane runs: the
+    // wake listener must serve the replacement's engine too.
+    let fresh = client.request(&json!({ "type": "new_session" }));
+    assert_eq!(fresh["data"], json!({ "cancelled": false }));
+    let id = client
+        .command(&json!({ "type": "prompt", "message": "run the long command in the background" }));
+    let (response, _) = client.wait_response(&id, TIMEOUT);
+    assert_eq!(response["success"], true, "the response: {response}");
+    // Turn 1 settles on the background command still running.
+    client.wait_event("agent_end", TIMEOUT);
+    // The completion row arrives unprompted: its turn is the second
+    // agent_end (the queue pump delivers the steered row).
+    client.wait_event("agent_end", Duration::from_secs(30));
+}
+
 /// The 143 exit must not queue behind the replacement's settle.
 #[test]
 fn rpc_sigterm_during_replacement_exits_promptly() {
@@ -1093,21 +1177,46 @@ impl TimedRpcChild {
         child
     }
 
+    /// Spawn against a live HTTP provider seeded in `models.json` (no faux script).
+    fn spawn_with_models(fixture: &std::path::Path, models: &Value) -> TimedRpcChild {
+        let mut child = Self::spawn_inner(fixture, None, Some(models));
+        child.begin_reading();
+        child
+    }
+
     /// Spawn with the reader deferred (stdout held unread until `begin_reading`).
     fn spawn_stalled(fixture: &std::path::Path, script: &Value) -> TimedRpcChild {
+        Self::spawn_inner(fixture, Some(script), None)
+    }
+
+    fn spawn_inner(
+        fixture: &std::path::Path,
+        script: Option<&Value>,
+        models: Option<&Value>,
+    ) -> TimedRpcChild {
         let home = tempfile::TempDir::new().unwrap();
+        let agent_dir = home.path().join("agent");
+        if let Some(models) = models {
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
+        }
         let bin = env!("CARGO_BIN_EXE_prime-agent");
-        let mut child = Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .args(["--mode", "rpc", "--resume", fixture.to_str().unwrap()])
             .env("HOME", home.path())
-            .env("PRIME_AGENT_FAUX_SCRIPT", script.to_string())
+            .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
             .env("RUST_LOG", "error")
             .current_dir(home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("binary present");
+            .stderr(Stdio::piped());
+        if let Some(script) = script {
+            command.env("PRIME_AGENT_FAUX_SCRIPT", script.to_string());
+        } else {
+            command.env_remove("PRIME_AGENT_FAUX_SCRIPT");
+        }
+        let mut child = command.spawn().expect("binary present");
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
@@ -1178,6 +1287,35 @@ impl TimedRpcChild {
         (id, sent)
     }
 
+    /// Read frames until an event of `event_type` arrives (failing if `response`
+    /// or `compaction_end` overtakes it).
+    fn wait_event(&mut self, event_type: &str, timeout: Duration) -> (Value, Vec<Value>) {
+        let deadline = Instant::now() + timeout;
+        let mut earlier = Vec::new();
+        let frames = self.frames.as_ref().expect("reader started");
+        loop {
+            let timeout_left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !timeout_left.is_zero(),
+                "timed out waiting for event {event_type} (earlier: {earlier:?})"
+            );
+            match frames.recv_timeout(timeout_left) {
+                Ok((_, frame)) => {
+                    if frame.get("type").and_then(Value::as_str) == Some(event_type) {
+                        return (frame, earlier);
+                    }
+                    earlier.push(frame);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("timed out waiting for event {event_type} (earlier: {earlier:?})")
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("rpc child closed before event {event_type} (earlier: {earlier:?})")
+                }
+            }
+        }
+    }
+
     /// Read frames until `id`'s response, with the events before it and their instants.
     fn wait_response(&mut self, id: &str, timeout: Duration) -> (Value, Vec<(Instant, Value)>) {
         let deadline = Instant::now() + timeout;
@@ -1213,27 +1351,188 @@ impl Drop for TimedRpcChild {
     }
 }
 
-/// The `compaction_start` frame must reach the client BEFORE the pipeline runs:
-/// the pre-summarizer CPU span runs without a yield, so without the flush the
-/// frame strands (TS writes stdout synchronously at the emit: the flush is parity).
+/// A local OpenAI-completions SSE mock that holds every summarizer request on a
+/// `Condvar` barrier until the test releases it, letting the test prove causally
+/// that `compaction_start` flushes to stdout while the summarizer is blocked.
+struct GatedSummarizerMock {
+    url: String,
+    gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    entered: std::sync::mpsc::Receiver<()>,
+}
+
+impl GatedSummarizerMock {
+    fn start(answers: Vec<&'static str>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind summarizer mock");
+        let url = format!(
+            "http://127.0.0.1:{}/v1",
+            listener.local_addr().expect("local addr").port()
+        );
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let answers = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            answers,
+        )));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let accept_gate = std::sync::Arc::clone(&gate);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let gate = std::sync::Arc::clone(&accept_gate);
+                let answers = std::sync::Arc::clone(&answers);
+                let entered_tx = entered_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = Self::serve(stream, &gate, &answers, &entered_tx);
+                });
+            }
+        });
+        Self { url, gate, entered }
+    }
+
+    fn release(&self) {
+        let (released, wake) = &*self.gate;
+        let mut released = released.lock().unwrap();
+        *released = true;
+        wake.notify_all();
+    }
+
+    fn serve(
+        mut stream: std::net::TcpStream,
+        gate: &(std::sync::Mutex<bool>, std::sync::Condvar),
+        answers: &std::sync::Mutex<std::collections::VecDeque<&'static str>>,
+        entered_tx: &std::sync::mpsc::Sender<()>,
+    ) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap_or_default();
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body)?;
+        let _ = entered_tx.send(());
+        {
+            let (released, wake) = gate;
+            let mut released = released.lock().unwrap();
+            while !*released {
+                released = wake.wait(released).unwrap();
+            }
+        }
+        let answer = answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or("unexpected summarizer call");
+        let mut payload = String::new();
+        for (delta, finish_reason) in [
+            (
+                json!({ "role": "assistant", "content": answer }),
+                Value::Null,
+            ),
+            (json!({}), json!("stop")),
+        ] {
+            let chunk = json!({
+                "id": "chatcmpl-rpc-compact",
+                "object": "chat.completion.chunk",
+                "created": 1_750_000_000,
+                "model": "mock-1",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }],
+            });
+            let _ = std::fmt::Write::write_fmt(&mut payload, format_args!("data: {chunk}\n\n"));
+        }
+        payload.push_str("data: [DONE]\n\n");
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{payload}"
+            )
+            .as_bytes(),
+        )
+    }
+}
+
+/// The `compaction_start` frame must reach the client BEFORE the pipeline
+/// completes: hold the mock summarizer behind a deterministic causal barrier
+/// until the client has observed `compaction_start`, then release it and verify
+/// `compaction_end` and the `compact` response arrive only after release.
 #[test]
 fn rpc_compact_flushes_the_start_frame_before_the_pipeline() {
     let home = tempfile::TempDir::new().unwrap();
     let fixture = home.path().join("sess").join("fixture.jsonl");
     write_corpus_fixture(&fixture, 10);
-    let script = json!({
-        // The split-turn cut makes two concurrent summarizer calls; the
-        // script queues one response each.
-        "responses": [
-            { "text": "corpus history summary: the scale corpus ran" },
-            { "text": "corpus turn-prefix summary: the final marker" },
-        ],
+    // The split-turn cut makes two concurrent summarizer calls; the mock
+    // holds both behind `release()` and answers one summary each.
+    let mock = GatedSummarizerMock::start(vec![
+        "corpus history summary: the scale corpus ran",
+        "corpus turn-prefix summary: the final marker",
+    ]);
+    let models = json!({
+        "providers": {
+            "prime-inference": {
+                "api": "openai-completions",
+                "baseUrl": mock.url,
+                "apiKey": "sk-rpc-compact",
+                "models": [{
+                    "id": "mock-1",
+                    "name": "Mock 1",
+                    "api": "openai-completions",
+                    "contextWindow": 128_000,
+                    "maxTokens": 4096
+                }]
+            }
+        }
     });
-    let mut client = TimedRpcChild::spawn(&fixture, &script);
+    let mut client = TimedRpcChild::spawn_with_models(&fixture, &models);
     let (ready, _) = client.command(&json!({ "type": "get_state" }));
     let (_, _) = client.wait_response(&ready, TIMEOUT);
-    let (id, sent) = client.command(&json!({ "type": "compact" }));
-    let (response, events) = client.wait_response(&id, TIMEOUT);
+    let (id, _) = client.command(&json!({ "type": "compact" }));
+
+    // Causal barrier: `compaction_start` MUST flush to stdout BEFORE we release
+    // the blocked summarizer HTTP calls (otherwise this read times out).
+    let (cs_event, earlier) = client.wait_event("compaction_start", TIMEOUT);
+    assert!(
+        !earlier.iter().any(|frame| {
+            matches!(
+                frame.get("type").and_then(Value::as_str),
+                Some("compaction_end" | "response")
+            )
+        }),
+        "compaction_end/response must not precede compaction_start: {earlier:?}"
+    );
+    assert_eq!(cs_event["reason"], "requested");
+    assert!(
+        cs_event.get("result").is_none(),
+        "compaction_start carries no result (TS shape)"
+    );
+    // Prove the compaction pipeline is actually blocked inside the summarizer
+    // while `compaction_start` has already arrived, and no terminal frame has
+    // landed yet.
+    mock.entered
+        .recv_timeout(TIMEOUT)
+        .expect("summarizer request reached the mock while gated");
+    let mut queued_while_gated = Vec::new();
+    let frames = client.frames.as_ref().expect("reader");
+    while let Ok((_, frame)) = frames.try_recv() {
+        queued_while_gated.push(frame);
+    }
+    assert!(
+        !queued_while_gated.iter().any(|frame| {
+            matches!(
+                frame.get("type").and_then(Value::as_str),
+                Some("compaction_end" | "response")
+            )
+        }),
+        "no compaction_end or compact response may arrive before the summarizer is released: {queued_while_gated:?}"
+    );
+
+    // Release the summarizer and verify `compaction_end` + the response land.
+    mock.release();
+    let (response, post_release_events) = client.wait_response(&id, TIMEOUT);
     assert_eq!(response["success"], true, "the response: {response}");
     let result = &response["data"];
     let summary = result["summary"].as_str().expect("the summary");
@@ -1246,35 +1545,11 @@ fn rpc_compact_flushes_the_start_frame_before_the_pipeline() {
         result["tokensBefore"].is_number(),
         "the CompactionResult shape"
     );
-    let mut cs: Option<(Instant, &Value)> = None;
-    let mut ce: Option<(Instant, &Value)> = None;
-    for (arrived, event) in &events {
-        match event.get("type").and_then(Value::as_str) {
-            Some("compaction_start") if cs.is_none() => cs = Some((*arrived, event)),
-            Some("compaction_end") if ce.is_none() => ce = Some((*arrived, event)),
-            _ => {}
-        }
-    }
-    let (start_at, cs_event) = cs.expect("the compaction_start event");
-    let (end_at, _) = ce.expect("the compaction_end event");
-    assert_eq!(cs_event["reason"], "requested");
     assert!(
-        cs_event.get("result").is_none(),
-        "compaction_start carries no result (TS shape)"
-    );
-    let cs_ms = start_at.duration_since(sent).as_secs_f64() * 1000.0;
-    let start_to_end_ms = end_at.duration_since(start_at).as_secs_f64() * 1000.0;
-    // The flush budget: a pipe write lands in microseconds; the span is tens of milliseconds here.
-    assert!(
-        cs_ms < 20.0,
-        "compaction_start arrived {cs_ms:.1}ms after the command: \
-         the queued frame stranded behind the pre-summarizer span"
-    );
-    // Anti-vacuity: a session too small to strand a frame would make the assert above vacuous.
-    assert!(
-        start_to_end_ms > 20.0,
-        "the compaction span after the start frame was only \
-         {start_to_end_ms:.1}ms: the fixture is too small to strand a frame"
+        post_release_events
+            .iter()
+            .any(|(_, event)| event.get("type").and_then(Value::as_str) == Some("compaction_end")),
+        "compaction_end must arrive after releasing the summarizer: {post_release_events:?}"
     );
 }
 

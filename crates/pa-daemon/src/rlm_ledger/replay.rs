@@ -18,6 +18,9 @@ pub(super) enum LedgerRecord {
         child: String,
         depth: u32,
         name: String,
+        factory: Option<super::RlmFactoryTag>,
+        decision_child: bool,
+        refine_child: bool,
     },
     Rename {
         child_id: String,
@@ -103,12 +106,22 @@ pub(super) fn parse_ledger_line(line: &str, index: usize) -> Result<Option<Ledge
             if depth < 1 || depth > u64::from(u32::MAX) {
                 bail!("malformed RLM ledger line {line_no}: invalid spawn record");
             }
+            // The optional run tag: a malformed one reads as untagged, so
+            // the edge itself survives.
+            let factory = record
+                .get("factory")
+                .and_then(|factory| serde_json::from_value(factory.clone()).ok());
+            let decision_child = record.get("decisionChild") == Some(&json!(true));
+            let refine_child = record.get("refineChild") == Some(&json!(true));
             Ok(Some(LedgerRecord::Spawn {
                 child_id,
                 parent,
                 child,
                 depth: depth as u32,
                 name,
+                factory,
+                decision_child,
+                refine_child,
             }))
         }
         "rename" => {
@@ -134,8 +147,8 @@ pub(super) fn parse_ledger_line(line: &str, index: usize) -> Result<Option<Ledge
             else {
                 bail!("malformed RLM ledger line {line_no}: invalid delete record");
             };
-            // The amendment record carries the deleted child's captured
-            // own usage; old readers skip unknown fields (no version bump).
+            // Older builds captured the deleted child's own usage here; old
+            // readers skip unknown fields (no version bump).
             let usage = match record.get("usage") {
                 None => None,
                 Some(usage) => Some(parse_deleted_usage(usage, line_no)?),
@@ -157,15 +170,11 @@ pub(super) struct ReplayState {
     pub(super) edges: Vec<RlmLedgerEdge>,
     pub(super) index: HashMap<String, usize>,
     pub(super) artifact_index: OnceLock<Mutex<ArtifactIndex>>,
-    pub(super) deleted_bucket: Mutex<Option<DeletedBucket>>,
-}
-
-/// Ledger rows are immutable within a replay, but restore/archive and transcript
-/// edits can change the inputs of the deleted-spend fold without any append.
-#[derive(Debug)]
-pub(super) struct DeletedBucket {
-    pub(super) inputs: Vec<Option<FileIdentity>>,
-    pub(super) usage: HashMap<String, crate::session_usage::SessionUsageSummary>,
+    /// Live edges by the durable session id (file-name stem) of their
+    /// recorded parent: the family walk's entry into the replay.
+    pub(super) children_by_parent_id: HashMap<String, Vec<usize>>,
+    /// Every recorded edge as a tree of durable session ids, built on first read.
+    pub(super) spawn_tree: OnceLock<Arc<super::SpawnTree>>,
 }
 
 pub(super) fn edge_key(child_id: &str, child: &str) -> String {
@@ -227,12 +236,6 @@ impl<'a> LivePathResolver<'a> {
         let sessions_candidate = self.sessions_dir.join(format!("{id}.jsonl"));
         if is_file(&sessions_candidate) {
             return Ok(Some(sessions_candidate));
-        }
-        if is_file(
-            &crate::session_archive::archive_dir(&self.agent_dir)
-                .join(crate::session_store::session_file_name(&id)),
-        ) {
-            return Ok(None);
         }
         let mut index = self
             .artifact_index

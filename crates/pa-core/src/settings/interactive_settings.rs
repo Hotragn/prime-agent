@@ -5,6 +5,7 @@
 use anyhow::{anyhow, Result};
 
 use super::manager::SettingsManager;
+use super::types::WebSearchProvider;
 
 impl SettingsManager {
     /// Global preference controlling refinement creation and context loading (default on).
@@ -21,6 +22,24 @@ impl SettingsManager {
     pub fn set_harness_refinements(&mut self, enabled: bool) -> Result<()> {
         self.global_mut().harness_refinements = Some(enabled);
         self.save_global_scope(&["harnessRefinements"])
+    }
+
+    /// The service the bundled websearch skill queries (default Serper). Global only, like the
+    /// stored keys it selects between: project settings cannot switch it.
+    #[must_use]
+    pub fn get_web_search_provider(&self) -> WebSearchProvider {
+        self.global_settings()
+            .web_search_provider
+            .unwrap_or_default()
+    }
+
+    /// Persist the web search provider to the global settings scope.
+    ///
+    /// # Errors
+    /// Returns an error when the global scope cannot be saved.
+    pub fn set_web_search_provider(&mut self, provider: WebSearchProvider) -> Result<()> {
+        self.global_mut().web_search_provider = Some(provider);
+        self.save_global_scope(&["webSearchProvider"])
     }
 
     /// The percentage ceiling for automatic compaction (default 95%).
@@ -135,13 +154,14 @@ impl SettingsManager {
         self.save_global_scope(&["images.autoResize"])
     }
 
+    /// `images.blockImages` (default off): on in the global OR the project scope. A project can
+    /// turn the privacy block on but never off, so a checked-out repo's settings file cannot
+    /// unblock images the machine owner blocked.
     #[must_use]
     pub fn get_block_images(&self) -> bool {
-        self.settings()
-            .images
-            .as_ref()
-            .and_then(|images| images.block_images)
-            .unwrap_or(false)
+        [self.global_settings(), self.project_settings()]
+            .into_iter()
+            .any(|scope| scope.images.as_ref().and_then(|images| images.block_images) == Some(true))
     }
 
     /// # Errors
@@ -194,6 +214,20 @@ impl SettingsManager {
     pub fn set_show_hardware_cursor(&mut self, enabled: bool) -> Result<()> {
         self.global_mut().show_hardware_cursor = Some(enabled);
         self.save_global_scope(&["showHardwareCursor"])
+    }
+
+    /// `emojiShortcodes` (default true).
+    #[must_use]
+    pub fn get_emoji_shortcodes(&self) -> bool {
+        self.settings().emoji_shortcodes.unwrap_or(true)
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error when the global settings scope cannot be saved.
+    pub fn set_emoji_shortcodes(&mut self, enabled: bool) -> Result<()> {
+        self.global_mut().emoji_shortcodes = Some(enabled);
+        self.save_global_scope(&["emojiShortcodes"])
     }
 
     #[must_use]
@@ -380,20 +414,5 @@ impl SettingsManager {
             .get_or_insert_with(Default::default)
             .enabled = Some(enabled);
         self.save_global_scope(&["factory.enabled"])
-    }
-
-    /// `enabledModels` (TS `getEnabledModels`/`setEnabledModels`): the
-    /// persisted model-scope patterns (`None` is no filter).
-    #[must_use]
-    pub fn get_enabled_models(&self) -> Option<Vec<String>> {
-        self.settings().enabled_models.clone()
-    }
-
-    /// # Errors
-    ///
-    /// Returns an error when the global settings scope cannot be saved.
-    pub fn set_enabled_models(&mut self, models: Option<Vec<String>>) -> Result<()> {
-        self.global_mut().enabled_models = models;
-        self.save_global_scope(&["enabledModels"])
     }
 }

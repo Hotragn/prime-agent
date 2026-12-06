@@ -16,12 +16,15 @@
 //! resumed child stays a child row (TS parity: the persisted depth).
 #![cfg(unix)]
 
+#[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pa_tui::agents_view::{AgentsHeadlessPlan, AgentsStep, AgentsViewOptions, AgentsViewUiMode};
 use pa_tui::interactive::SessionSelection;
@@ -104,14 +107,8 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
         "15000",
     );
     let child = command.spawn().expect("spawn prime-agent --mode daemon");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if socket.exists() {
-            return Supervisor { child, socket };
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("supervisor socket never appeared");
+    daemon_socket::wait_until_listening(&socket, Duration::from_secs(15));
+    Supervisor { child, socket }
 }
 
 /// One saved-session fixture: a session header whose `parentSession`/`rlmDepth`
@@ -264,7 +261,7 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
     // aggregates the whole not-running descendant tree.
     let collapsed = first_frame_of(&view.frames, "orchestrator chat");
     assert!(
-        collapsed.contains("\u{25b8} 2 subagents (0 running)"),
+        collapsed.contains("\u{25b8} 2 subagents · 0 running"),
         "the collapsed parent shows its ONE tree-aggregated summary row:\n{collapsed}"
     );
     assert!(
@@ -276,7 +273,7 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
     // collapsed summary keeps the grandchild hidden until the child expands.
     let expanded = first_frame_of(&view.frames, "worker alpha");
     assert!(
-        expanded.contains("\u{25be} 2 subagents (0 running)"),
+        expanded.contains("\u{25be} 2 subagents · 0 running"),
         "the expanded summary row keeps the tree aggregate and flips its marker:\n{expanded}"
     );
     assert!(
@@ -305,7 +302,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
     // The drilled-in child's transcript: the tray carries the subagent session's `depth N` label
     // (TS `getTrayLocationLabel`).
     let child_options = pa_tui::interactive::InteractiveOptions {
-        models: None,
         socket_path: supervisor.socket.clone(),
         cwd: PathBuf::from("/tmp"),
         model_catalog: Vec::new(),
@@ -399,7 +395,7 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
     // frame renders from the live roster alone — TS `applySessionList`).
     let returned = first_frame_of(&back.frames, "orchestrator chat");
     assert!(
-        returned.contains("\u{25b8} 2 subagents (0 running)"),
+        returned.contains("\u{25b8} 2 subagents · 0 running"),
         "the opened child rides the parent's ONE aggregate (a top-level flip would leave the grandchild alone behind the summary):\n{returned}"
     );
     assert!(
@@ -408,7 +404,7 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
     );
     let expanded = frame_of(&back.frames, "worker alpha");
     assert!(
-        expanded.contains("\u{25be} 2 subagents (0 running)"),
+        expanded.contains("\u{25be} 2 subagents · 0 running"),
         "the expanded parent tree carries the live child:\n{expanded}"
     );
     assert!(
@@ -416,7 +412,7 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         "the grandchild stays hidden until the resumed child expands:\n{expanded}"
     );
     assert!(
-        expanded.contains("\u{25b8} 1 subagents (0 running)"),
+        expanded.contains("\u{25b8} 1 subagent · 0 running"),
         "the resumed child's own subtree stays behind its collapsed summary row:\n{expanded}"
     );
     assert!(

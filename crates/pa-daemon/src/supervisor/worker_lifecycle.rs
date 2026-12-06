@@ -13,10 +13,17 @@ use super::{
     anyhow, create_command_payload, json, persist_worker, socket, util, Arc, Context,
     DaemonCommand, DaemonWorkerDescriptor, DaemonWorkerLifecycle, DurableDaemonCreateCommand,
     Duration, EngineModelSelection, Map, Ordering, Path, ResidentWorker, Result, RouteAdmission,
-    Supervisor, TempSync, TypedCreateRejection, Value, ROUTE_TIMEOUT_MS,
+    Supervisor, TempSync, TypedCreateRejection, Value, WorkerTransition, ROUTE_TIMEOUT_MS,
 };
 use crate::lease::is_process_alive;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
+use pa_types::platform::process::RecordedProcess;
+
+/// Which admission path publishes a fresh worker's passive family.
+pub(crate) enum RosterFamilySeedOwner {
+    Create,
+    Registration,
+}
 
 impl Supervisor {
     /// Complete a tombstoned stop for a worker encountered at adoption: adoption
@@ -33,7 +40,7 @@ impl Supervisor {
             // The worker outlived the stop: connect and forward the ORIGINAL stop intent —
             // kill for the kill stop, shutdown for the resumable stop. A failed connect
             // degrades to the finalize below.
-            resident.intentional_stop.store(true, Ordering::SeqCst);
+            resident.transition(WorkerTransition::RequestStop);
             // TS stopWorker(force) bounds the graceful IPC leg to one
             // second before process escalation. Auth and stop share that
             // budget: the ordinary route's 30s timeout begins only AFTER
@@ -67,11 +74,12 @@ impl Supervisor {
             // only with a provably-gone process — the settle is not a death certificate.
             let settled = self.finalize_worker_stop(resident, None).await;
             if settled {
-                self.retire_worker_after_stop(resident).await;
-                self.log_line(&format!(
-                    "finished the tombstoned stop of session worker {}",
-                    resident.worker_id
-                ));
+                if self.retire_worker_after_stop(resident, false).await {
+                    self.log_line(&format!(
+                        "finished the tombstoned stop of session worker {}",
+                        resident.worker_id
+                    ));
+                }
             } else {
                 self.log_line(&format!(
                     "tombstoned stop of session worker {} not settled; descriptor kept",
@@ -86,11 +94,12 @@ impl Supervisor {
             if resident.descriptor.lock().await.owner_client_id.is_some() {
                 self.finalize_owned_stop(resident).await;
             }
-            self.retire_worker_after_stop(resident).await;
-            self.log_line(&format!(
-                "finished the tombstoned per-session stop of session worker {}",
-                resident.worker_id
-            ));
+            if self.retire_worker_after_stop(resident, false).await {
+                self.log_line(&format!(
+                    "finished the tombstoned per-session stop of session worker {}",
+                    resident.worker_id
+                ));
+            }
         }
     }
 
@@ -99,6 +108,7 @@ impl Supervisor {
         self: &Arc<Self>,
         create: &DaemonCommand,
         owner_client_id: Option<String>,
+        family_seed_owner: RosterFamilySeedOwner,
     ) -> Result<(Arc<ResidentWorker>, Value)> {
         let DaemonCommand::Create {
             session_path,
@@ -270,6 +280,10 @@ impl Supervisor {
             // The scripted-parent verification seam: a dropped key leaves
             // spawned children scriptless.
             "childScript",
+            // The decision-child flag (`rlm.spawn kind="decision"`): a
+            // dropped key respawns the decision child as a regular agent
+            // session.
+            "decisionChild",
             // The semantic-edge spawn anchor rides the durable create so a
             // respawned child keeps its provenance (its ledger
             // re-registers idempotently either way).
@@ -349,6 +363,11 @@ impl Supervisor {
         };
         let descriptor_path = self.descriptor_dir.join(format!("{worker_id}.json"));
         let resident = ResidentWorker::new(worker_id.clone(), descriptor, descriptor_path.clone());
+        // Claim before registration can observe the newly inserted resident.
+        resident.roster_family_seed_owned_by_create.store(
+            matches!(family_seed_owner, RosterFamilySeedOwner::Create),
+            Ordering::SeqCst,
+        );
         // TS stores `worker.launchEnv` before the spawn.
         resident.set_launch_env(client_launch_env);
         // Register the resident before spawning: the worker's boot self-registration must
@@ -507,7 +526,7 @@ impl Supervisor {
         }
         // The create completed with a validated session identity: client commands may
         // now be routed to this worker — nothing overtakes the session's create.
-        resident.note_session_ready();
+        resident.transition(WorkerTransition::SessionReady);
         let pid = child.id().unwrap_or(0);
         self.spawn_monitor(Arc::clone(&resident), Some(child), u64::from(pid), None);
         Ok((resident, create_summary))
@@ -599,17 +618,18 @@ impl Supervisor {
     /// The plain kill's stop aftermath, run on every route outcome: TS's root-kill block wraps
     /// the forward in a `finally`, so a hung worker still completes the stop. The stop's only
     /// `Err` is the tombstone persist, so the worker stays untouched and the kill retryable.
+    /// Returns `true` once the worker is stopped, retired from the registry, and finalized.
     pub(super) async fn finish_plain_kill_stop(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
         rest: &Map<String, Value>,
-    ) {
+    ) -> bool {
         if let Err(error) = self.stop_worker(resident).await {
             self.log_line(&format!(
                 "session worker {} stop after kill failed: {error:#}; the stop never durably started and stays retryable",
                 resident.worker_id
             ));
-            return;
+            return false;
         }
         // The archived-stop finalize (the plain kill's durable half): the killed tree's
         // scheduled jobs cancel durably and the root file carries the `archived` state, so
@@ -619,15 +639,9 @@ impl Supervisor {
             .get("rlmLedgerDelete")
             .and_then(Value::as_str)
             .and_then(crate::rlm_ledger::RlmLedgerDeleteReason::from_wire)
-            .map(|_| crate::stop_cleanup::DeletedChild {
-                child_id: rest
-                    .get("rlmChildId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            });
+            .map(|_| crate::stop_cleanup::DeletedChild);
         self.finalize_worker_stop(resident, deleted_child.as_ref())
-            .await;
+            .await
     }
 
     /// The worker-driven idle passivation (TS's `idleEvictionMinutes`
@@ -735,10 +749,9 @@ impl Supervisor {
         // `persistWorkerStopTombstone`): a supervisor that dies mid-stop, or a worker that
         // survives the escalation, must never be adopted as healthy by a later boot.
         self.persist_stop_tombstone_stop(resident).await?;
-        resident.intentional_stop.store(true, Ordering::SeqCst);
-        // The stop is intentional: routes waiting out a replacement must
-        // fail fast instead of parking on this worker.
-        resident.note_retired();
+        // The stop is intentional and final: routes waiting out a replacement
+        // must fail fast instead of parking on this worker.
+        resident.transition(WorkerTransition::RetireStopped);
         // The fence releases past the retire (a tombstone-persist failure
         // fails the stop before it, and the worker stays fully
         // routable) and before the shutdown route, which needs a permit
@@ -771,7 +784,7 @@ impl Supervisor {
         }
         // The per-session stop shares the terminal-stop contract: the descriptor dies only
         // with a provably-gone process — a worker that missed the shutdown stays adoptable.
-        self.retire_worker_after_stop(resident).await;
+        self.retire_worker_after_stop(resident, false).await;
         // A client-owned (ephemeral) worker's scheduled jobs die with the
         // registration (TS `cancelEphemeralWorkerScheduledJobs`).
         let ephemeral = resident.descriptor.lock().await.owner_client_id.is_some();
@@ -794,14 +807,19 @@ impl Supervisor {
 
     /// Delete one stopped worker's descriptor only after its process is provably gone (TS
     /// `stopWorkerUntracked`'s contract): deleting the descriptor of a live worker orphans
-    /// it behind its lease.
-    pub(super) async fn retire_worker_after_stop(self: &Arc<Self>, resident: &Arc<ResidentWorker>) {
-        let (pid, start_id, recovery_journal_path) = {
+    /// it behind its lease. Returns whether the descriptor was deleted or already absent.
+    pub(super) async fn retire_worker_after_stop(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        keep_interrupted_work: bool,
+    ) -> bool {
+        let (pid, start_id, recovery_journal_path, no_session) = {
             let descriptor = resident.descriptor.lock().await;
             (
                 descriptor.pid as u32,
                 descriptor.process_start_id.clone(),
                 descriptor.recovery_journal_path.clone(),
+                descriptor.create_command.no_session == Some(true),
             )
         };
         // An unobservable identity never receives the escalation's signals; a live process
@@ -816,34 +834,57 @@ impl Supervisor {
                     "session worker {} survived the shutdown escalation; descriptor tombstoned for the next boot",
                     resident.worker_id
                 ));
+                false
             }
             _ if alive_unverified => {
                 self.log_line(&format!(
                     "session worker {} cannot be identity-verified; descriptor tombstoned for the next boot",
                     resident.worker_id
                 ));
+                false
             }
             _ => {
                 // The worker is provably gone, so its kernels can no longer
                 // run their teardown reap: kill the `bash()` groups they
                 // journaled before the descriptor dies with its files.
                 self.reap_dead_worker_orphans(resident).await;
+                if keep_interrupted_work
+                    && !no_session
+                    && crate::journal::WorkerRecoveryJournal::read_interrupted(Path::new(
+                        &recovery_journal_path,
+                    ))
+                {
+                    // A shutdown-continued worker keeps descriptor and journal so
+                    // the next boot can adopt the interrupted work. An in-memory
+                    // noSession worker has no saved conversation to adopt.
+                    let mut descriptor = resident.descriptor.lock().await;
+                    descriptor.stop_requested_at = None;
+                    descriptor.archive_on_stop = None;
+                    let _ = persist_worker(&resident.descriptor_path, &descriptor);
+                    return false;
+                }
                 // Metadata retirement historically treats failed liveness probes
                 // as gone. Journal deletion needs positive owner-death evidence:
                 // an unobservable process may still be writing durable work.
-                if recovery_journal_owner_is_gone(
-                    crate::lease::is_process_alive(pid).ok(),
-                    start_id.as_deref(),
-                    crate::lease::get_process_start_id(pid).as_deref(),
-                ) {
+                if RecordedProcess::probe(pid, start_id.as_deref()) == RecordedProcess::Gone {
                     let _ = std::fs::remove_file(&recovery_journal_path);
                 }
-                let _ = std::fs::remove_file(&resident.descriptor_path);
+                match std::fs::remove_file(&resident.descriptor_path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        self.log_line(&format!(
+                            "failed to retire the descriptor of session worker {}: {error}; descriptor kept",
+                            resident.worker_id
+                        ));
+                        return false;
+                    }
+                    Ok(()) | Err(_) => {}
+                }
                 // The identity-pending side record dies with the descriptor it shadows
                 // (an orphaned pending would shadow the next identity).
                 let _ = crate::descriptor::clear_identity_pending(&resident.descriptor_path);
                 // The reaper alone owns orphan-journal removal. A read or
                 // identity-verified kill failure must preserve its retry records.
+                true
             }
         }
     }
@@ -875,11 +916,9 @@ impl Supervisor {
         let _ = tokio::task::spawn_blocking(move || {
             // Stop escalation and adopted-process watch failures do not
             // prove death. The proof and reap must use the same owner pid.
-            if !recovery_journal_owner_is_gone(
-                crate::lease::is_process_alive(worker_pid as u32).ok(),
-                start_id.as_deref(),
-                crate::lease::get_process_start_id(worker_pid as u32).as_deref(),
-            ) {
+            if RecordedProcess::probe(worker_pid as u32, start_id.as_deref())
+                != RecordedProcess::Gone
+            {
                 return;
             }
             pa_core::kernel::orphan_journal::reap_worker_orphan_processes(
@@ -888,23 +927,6 @@ impl Supervisor {
             );
         })
         .await;
-    }
-}
-
-/// A dead process or a verified replacement identity proves the old writer
-/// is gone. Failed probes and missing live identities preserve the journal.
-pub(super) fn recovery_journal_owner_is_gone(
-    process_alive: Option<bool>,
-    expected_start_id: Option<&str>,
-    current_start_id: Option<&str>,
-) -> bool {
-    match process_alive {
-        Some(false) => true,
-        Some(true) => match (expected_start_id, current_start_id) {
-            (Some(expected), Some(current)) => expected != current,
-            _ => false,
-        },
-        None => false,
     }
 }
 
@@ -919,11 +941,7 @@ pub(super) async fn worker_process_gone(pid: u64, start_id: Option<String>) -> b
     }
     // On macOS the start-id probe shells out to `ps`: keep it off the executor.
     tokio::task::spawn_blocking(move || {
-        recovery_journal_owner_is_gone(
-            crate::lease::is_process_alive(pid).ok(),
-            start_id.as_deref(),
-            crate::lease::get_process_start_id(pid).as_deref(),
-        )
+        RecordedProcess::probe(pid, start_id.as_deref()) == RecordedProcess::Gone
     })
     .await
     .unwrap_or(false)
@@ -1014,7 +1032,7 @@ impl crate::update_stop::WorkerStopTransport for std::sync::Arc<Supervisor> {
         resident: &Arc<ResidentWorker>,
         timeout: Duration,
     ) -> Result<()> {
-        resident.intentional_stop.store(true, Ordering::SeqCst);
+        resident.transition(WorkerTransition::RequestStop);
         let response = self
             .route_command_typed(
                 resident,
@@ -1084,26 +1102,6 @@ mod tests {
         pid
     }
 
-    #[test]
-    fn recovery_journal_retirement_requires_positive_owner_death_evidence() {
-        for (alive, expected, current, gone) in [
-            (Some(false), None, None, true),
-            (Some(true), Some("old"), Some("new"), true),
-            (Some(true), Some("same"), Some("same"), false),
-            (Some(true), None, Some("current"), false),
-            (Some(true), Some("expected"), None, false),
-            (Some(true), None, None, false),
-            (None, Some("old"), Some("new"), false),
-            (None, None, None, false),
-        ] {
-            assert_eq!(
-                recovery_journal_owner_is_gone(alive, expected, current),
-                gone,
-                "liveness={alive:?}, expected={expected:?}, current={current:?}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn the_provably_gone_retire_removes_the_recovery_journal() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1145,7 +1143,7 @@ mod tests {
         let resident =
             ResidentWorker::new("w-gone".to_string(), descriptor, descriptor_path.clone());
 
-        supervisor.retire_worker_after_stop(&resident).await;
+        assert!(supervisor.retire_worker_after_stop(&resident, false).await);
 
         assert!(
             !journal_path.exists(),
@@ -1156,6 +1154,53 @@ mod tests {
         assert_eq!(std::fs::read(unowned_journal).unwrap(), retained);
         assert_eq!(std::fs::read(unknown_journal).unwrap(), retained);
     }
+    #[tokio::test]
+    async fn retirement_reports_unlink_failure_and_keeps_pending_identity_for_retry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let supervisor = supervisor_in(dir.path());
+        let descriptor_path = supervisor.descriptor_dir.join("w-retire.json");
+        // No recorded identity means this fixture never reaches a signal
+        // carrier. A directory forces an unlink error even when run as root.
+        let descriptor: DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-retire",
+            "pid": 0,
+            "socketPath": dir.path().join("worker.sock"),
+            "recoveryJournalPath": dir.path().join("recovery.jsonl"),
+            "supervisorSocketPath": supervisor.options.socket_path,
+            "authenticationToken": "token",
+            "rootActiveSessionId": "w-retire",
+            "createdAt": "2026-10-07T00:00:00Z",
+            "updatedAt": "2026-10-07T00:00:00Z",
+            "lifecycle": "ready",
+            "createCommand": {},
+            "consecutiveFailures": 0,
+        }))
+        .expect("descriptor");
+        std::fs::create_dir(&descriptor_path).expect("blocked descriptor path");
+        crate::descriptor::write_identity_pending(
+            &descriptor_path,
+            "moved-session",
+            "moved.jsonl",
+            "2026-10-07T00:00:01Z",
+        )
+        .expect("pending identity");
+        let resident =
+            ResidentWorker::new("w-retire".to_string(), descriptor, descriptor_path.clone());
+
+        assert!(!supervisor.retire_worker_after_stop(&resident, false).await);
+        assert!(descriptor_path.is_dir());
+        assert!(crate::descriptor::read_identity_pending(&descriptor_path).is_some());
+
+        std::fs::remove_dir(&descriptor_path).expect("unblock descriptor path");
+        persist_worker(&descriptor_path, &*resident.descriptor.lock().await)
+            .expect("descriptor persisted for retry");
+        assert!(supervisor.retire_worker_after_stop(&resident, false).await);
+        assert!(!descriptor_path.exists());
+        assert!(crate::descriptor::read_identity_pending(&descriptor_path).is_none());
+        assert!(supervisor.retire_worker_after_stop(&resident, false).await);
+    }
+
     #[tokio::test]
     async fn a_live_worker_keeps_its_orphan_journal() {
         let dir = tempfile::tempdir().expect("temp dir");

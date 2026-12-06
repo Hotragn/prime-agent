@@ -9,6 +9,7 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
         "agent_messages_pause",
         "agent_messages_clear",
         "bash_consumed",
+        "inbox_drain",
         "abort",
     ] {
         for state in ["last", "busy", "remaining"] {
@@ -34,14 +35,14 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
             worker.roster_pushes = roster_pushes;
             // Represent a run whose AgentEnd retained its note for queued work.
             *engine.note.lock().unwrap() = Some("checking deployment".to_string());
-            worker.register_prompt_admission("owned-note");
+            worker.register_prompt_admission("owned-note", None);
             assert!(worker.prompt_admissions.commit("owned-note"));
             {
                 let mut core = worker.core.lock().unwrap();
                 core.created = true;
                 core.busy = state == "busy";
                 core.queued_input_suspended = true;
-                if command != "bash_consumed" {
+                if !matches!(command, "bash_consumed" | "inbox_drain") {
                     let mut row = queued_prompt("withdraw me", TurnPolicy::Queued);
                     row.admission_id = Some("owned-note".to_string());
                     if command.starts_with("agent_messages_") {
@@ -59,25 +60,59 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
                 }
             }
             if command == "bash_consumed" {
-                admit_bash_completion_notice(
+                admit_kernel_notice(
                     &worker.recovery,
                     &worker.core,
-                    &Arc::new(Notify::new()),
-                    &crate::engine::BashCompletionNotice {
-                        pid: 4321,
-                        command: "fixture command".to_string(),
-                        exit_code: 0,
-                    },
+                    &Arc::new(crate::worker::WorkNotify::new(Arc::default())),
+                    crate::engine::KernelNotice::bash_completion(4321, "fixture command", 0),
                     || false,
                 );
                 withdraw_bash_completion_notice(
                     &worker.recovery,
                     &worker.core,
+                    /*inbox*/
+                    None, // The direct steering lane carries no inbox store.
                     &crate::engine::BashConsumedNotice {
                         pid: 4321,
                         command: "fixture command".to_string(),
                     },
                     Some(engine.as_ref()),
+                );
+            } else if command == "inbox_drain" {
+                // THE DRAIN SWEEP'S CLEAR: a background kernel task's
+                // `rlm.inbox.read` drained the store and fired the sweep
+                // while the queued wake row was the session's last work —
+                // the clear belongs to that sweep, at the drain.
+                let inbox = Arc::new(pa_core::session_engine::inbox::SessionInbox::in_memory());
+                let arrivals: pa_core::session_engine::inbox::InboxArrivals =
+                    Arc::new(Mutex::new(Vec::new()));
+                let _ = admit_inbox_notice(
+                    &worker.recovery,
+                    &worker.core,
+                    &Arc::new(crate::worker::WorkNotify::new(Arc::default())),
+                    &inbox,
+                    &arrivals,
+                    pa_core::session_engine::inbox::InboxNotice {
+                        class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
+                        sender: Some("fixture command".to_string()),
+                        text: "[bash-done pid:4321 exit:0]".to_string(),
+                        meta: json!({ "pid": 4321, "command": "fixture command", "exitCode": 0 }),
+                    },
+                    Lane::Steering,
+                    || false,
+                    None,
+                );
+                assert_eq!(
+                    inbox.drain().len(),
+                    1,
+                    "{command}/{state}: the read drained the waiting message"
+                );
+                withdraw_drained_inbox_notice(
+                    &worker.recovery,
+                    &worker.core,
+                    &arrivals,
+                    &inbox,
+                    engine.as_ref(),
                 );
             } else {
                 let payload = match command {
@@ -117,4 +152,92 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
             }
         }
     }
+}
+
+/// The quiescence observation's bash lane: no background work counts zero,
+/// an admitted `[bash-done]` notice counts as the pending wake until it is
+/// withdrawn, a plain queued prompt never counts, and the
+/// `wait_for_headless_completion` answer carries the count as an additive
+/// key next to the TS status.
+#[tokio::test]
+async fn headless_completion_counts_the_bash_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(NoteWitnessEngine::default());
+    let mut worker = Worker::new(
+        WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: dir.path().join("supervisor.sock"),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "bash-quiescence".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: Some(true),
+            script: Some(json!({ "responses": ["unused"] })),
+        },
+        None,
+    );
+    worker.engine = engine.clone();
+    let (roster_pushes, _pending) = crate::roster_activity::RosterPushQueue::observed_for_test();
+    worker.roster_pushes = roster_pushes;
+    worker.core.lock().unwrap().created = true;
+
+    // No background work: the bash lane counts zero, and the answer still
+    // carries the TS autonomous status.
+    let quiet = worker
+        .dispatch("wait_for_headless_completion", &json!({}))
+        .await;
+    assert!(
+        quiet.success,
+        "wait_for_headless_completion failed: {quiet:?}"
+    );
+    assert_eq!(
+        quiet.data.as_ref().unwrap()["outstandingBackgroundJobs"],
+        0,
+        "no background work must count zero: {quiet:?}"
+    );
+    assert_eq!(
+        quiet.data.as_ref().unwrap()["enabled"],
+        false,
+        "the TS status must ride alongside the count: {quiet:?}"
+    );
+
+    // An admitted `[bash-done]` notice is completed work whose wake is
+    // still pending delivery; a plain queued prompt never counts.
+    admit_kernel_notice(
+        &worker.recovery,
+        &worker.core,
+        &Arc::new(crate::worker::WorkNotify::new(Arc::default())),
+        crate::engine::KernelNotice::bash_completion(4321, "fixture command", 0),
+        || false,
+    );
+    worker
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .push_back(queued_prompt("ordinary", TurnPolicy::Queued));
+    assert_eq!(
+        worker.outstanding_background_jobs(),
+        1,
+        "the pending [bash-done] wake must count as background work"
+    );
+
+    // The consumed notice withdraws; the bash lane quiets again.
+    withdraw_bash_completion_notice(
+        &worker.recovery,
+        &worker.core,
+        /*inbox*/
+        None, // The direct steering lane carries no inbox store.
+        &crate::engine::BashConsumedNotice {
+            pid: 4321,
+            command: "fixture command".to_string(),
+        },
+        Some(engine.as_ref()),
+    );
+    assert_eq!(
+        worker.outstanding_background_jobs(),
+        0,
+        "the withdrawn notice must not count as background work"
+    );
 }

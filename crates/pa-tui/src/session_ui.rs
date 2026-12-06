@@ -10,6 +10,7 @@ mod commands;
 mod factory;
 mod heartbeats;
 mod keys;
+mod library;
 mod lifecycle;
 mod model_picker;
 mod notes;
@@ -20,6 +21,8 @@ mod sessions_fork;
 mod settings;
 mod share;
 mod stream;
+mod window;
+pub(crate) use window::TranscriptPageNote;
 
 pub(crate) use apply::CompactionAbortNote;
 use auth::{McpAuthIntent, PendingModelSignIn, SetModelOutcome};
@@ -33,6 +36,7 @@ pub(crate) use heartbeats::HeartbeatsUpdate;
 /// session open instead of echoing into the editor.
 pub(crate) use keys::opening_echo_key_claimed;
 use keys::SelectionAutoScroll;
+pub(crate) use library::LibraryUpdate;
 pub(crate) use model_picker::picker_viewport_rows;
 pub(crate) use model_picker::ModelCatalogUpdate;
 use panels::pop_superseded_attempt_row;
@@ -41,7 +45,7 @@ use prompt::PromptOrder;
 pub(crate) use prompt::PromptSubmitNote;
 pub(crate) use prompt::SubmitBehavior;
 use sessions_fork::{create_session, terminal_columns};
-use settings::PendingConfirm;
+pub(crate) use settings::PendingConfirm;
 pub(crate) use settings::ReloadNote;
 pub(crate) use share::{ShareNote, TracesUploadNote, UpdateNote};
 use share::{ShareRun, TraceUploadAllRun, TracesLoginIntent};
@@ -94,7 +98,7 @@ use crate::snapshot::{
 };
 use crate::tree_selector::{TreeSelector, TreeSelectorAction};
 use crate::user_message_selector::{UserMessageSelector, UserMessageSelectorAction};
-use crate::view::{AgentView, ShareLoader};
+use crate::view::{AgentView, Overlay, ShareLoader};
 
 use crossterm::event::KeyEvent;
 use std::time::{Duration, Instant};
@@ -144,11 +148,6 @@ pub(crate) fn last_assistant_text_of(chat: &[ChatEntry]) -> Option<String> {
     })
 }
 
-pub(crate) struct TranscriptBackfillNote {
-    pub epoch: u64,
-    pub entries: std::result::Result<Vec<ChatEntry>, String>,
-}
-
 pub(crate) struct SessionUi {
     pub(crate) client: DaemonClient,
     pub(crate) active_session_id: String,
@@ -171,9 +170,6 @@ pub(crate) struct SessionUi {
     session_dir: Option<PathBuf>,
     script_path: Option<PathBuf>,
     model_selection: ModelSelection,
-    /// The `--models` scope patterns carried into every `create` config: the daemon resolves them
-    /// per create, so a `/new` session keeps the scope.
-    models: Option<Vec<String>>,
     /// The `/model` picker's catalog: a startup snapshot (the bundled
     /// fallback), replaced by the daemon's `get_model_catalog` response.
     model_catalog: Vec<pa_types::ai::Model>,
@@ -198,6 +194,7 @@ pub(crate) struct SessionUi {
     /// `None` until the first sample, a rebind restarts it.
     speed_stats: Option<SpeedStats>,
     service_tier: Option<String>,
+    pending_model_fallback_message: Option<String>,
     client_settings: Option<std::sync::Arc<dyn crate::client_settings::ClientSettings>>,
     /// The ban-risk warning's view-local dedup (TS
     /// `anthropicSubscriptionWarningShown`): this VIEW's own
@@ -244,6 +241,20 @@ pub(crate) struct SessionUi {
     context: Option<crate::chrome::ContextUsage>,
     list_rows: Vec<Value>,
     pub(crate) turn_active: bool,
+    /// An agent run is in flight (`agent_start` .. `agent_end`): the OSC
+    /// 7501 report stays working across the run's per-step turn
+    /// boundaries.
+    pub(crate) run_open: bool,
+    /// The open run's outcome so far: done, error after a failed step,
+    /// idle after a cancellation.
+    run_outcome: crate::program_status::Status,
+    /// A failed run's outcome, held while its overflow recovery compaction
+    /// runs: that compaction's end decides it.
+    outcome_after_compaction: Option<crate::program_status::Status>,
+    /// The outcome the chat surface reports at rest (the OSC 7501
+    /// done/error input), set at the run's end and cleared at the next
+    /// turn's start, at attach, and when the session closes.
+    pub(crate) settled: Option<crate::program_status::Status>,
     /// Completed turns observed on this connection. A prompt ACK may arrive
     /// after its entire streamed turn; it must not restart the loader then.
     turn_ends_seen: u64,
@@ -265,7 +276,6 @@ pub(crate) struct SessionUi {
     aborted_tools: std::collections::HashSet<String>,
     pub(crate) last_assistant_text: Option<String>,
     pub(crate) osc_sink: crate::clipboard::OscSink,
-    pending_confirm: Option<PendingConfirm>,
     traces: Option<crate::traces::TracesCommandsHandle>,
     provider_auth: Option<crate::provider_auth::ProviderAuthCommandsHandle>,
     /// A model selection parked on the provider's sign-in: the picker applied a model whose
@@ -293,12 +303,25 @@ pub(crate) struct SessionUi {
     /// Monotonic id of the latest issued kernel-bash list request; a late response from an older
     /// request must not repaint a newer snapshot.
     bash_list_epoch: u64,
+    /// The daemon closed the attached session (`session_closed`). A closed session has no live
+    /// shells: no kernel-bash list is requested or applied for it, so the dock stays at zero
+    /// shells until the next attach clears the flag.
+    session_closed: bool,
     bash_updates: mpsc::UnboundedSender<BashActivityUpdate>,
-    /// The last `factory_activity` graph reply (the dock count's cache and
-    /// the page open's mount, the `bash_activities` pattern): the
-    /// always-on 2s poll keeps it current whether or not the page is
-    /// open.
+    /// The last `factory_activity` graph reply (the `bash_activities`
+    /// pattern): the always-on 2s poll keeps it current whether or not
+    /// the page is open. Every reader scopes it to the attached
+    /// session — the dock's count, the run page open's mount, and the
+    /// factory page's three seams: the mount seed's merge, the
+    /// overview fold's uncarried-row fill, and the older-daemon
+    /// version-skew fallback.
     factory_graph: serde_json::Value,
+    /// The last good `factory_activity` `overview` reply (the factory
+    /// page's own mount cache): every session's active runs, assembled by
+    /// the supervisor. A failed or malformed fetch keeps the last good
+    /// snapshot — the page never repaints an unreadable overview as an
+    /// empty one.
+    factory_overview: serde_json::Value,
     /// The durable session id the open `/factory` view was mounted on: the
     /// rebind fold keeps the view across a same-session reattach (`Unknown
     /// active session` recovery) and closes it only when a different
@@ -315,12 +338,31 @@ pub(crate) struct SessionUi {
     /// Monotonic id of the latest issued factory refresh; an older
     /// response never repaints a newer snapshot.
     factory_list_epoch: u64,
+    /// Monotonic id of the latest node document request; an out-of-order
+    /// instance fetch never overwrites the current document.
+    factory_node_epoch: u64,
     /// Where background factory refreshes deliver the run graph (the run
     /// loop folds them into the open view).
     factory_updates: mpsc::UnboundedSender<FactoryUpdate>,
+    /// Where the machine-library page's open-path list fetch delivers
+    /// (the library page's channel, the factory lane's sibling).
+    library_updates: mpsc::UnboundedSender<LibraryUpdate>,
+    /// Monotonic id of the latest issued library list fetch; an older
+    /// response never repaints a newer open's list.
+    library_list_epoch: u64,
+    /// Monotonic id of the latest drill-in fetch; an older reply never
+    /// replaces a newer drill-in.
+    library_detail_epoch: u64,
+    /// Whether one overview refresh is still in flight (the page poll's
+    /// serialization): a tick that fires while the fetch runs waits for
+    /// the next cadence instead of stacking a second request.
+    library_overview_in_flight: bool,
+    /// Monotonic id of the latest issued overview fetch; an older
+    /// response never repaints a newer page lifetime's rows.
+    library_overview_epoch: u64,
     /// The open view's selected run id: the refresh's watch target.
     factory_selected_run: Option<String>,
-    /// The subagent summary line holds keyboard focus.
+    /// The activity dock holds keyboard focus (and renders expanded).
     subagents_focused: bool,
     activity_group: crate::chrome::ActivityGroup,
     subagent_counts: crate::subagents::SubagentCounts,
@@ -328,9 +370,14 @@ pub(crate) struct SessionUi {
     /// subagent linkage; `None` for unpersisted sessions).
     session_file: Option<String>,
     pub(crate) pending_selection: Option<SessionSelection>,
+    pub(crate) pending_selection_rlm_depth: Option<u32>,
+    pub(crate) pending_selection_origin: Option<crate::interactive::SelectionOrigin>,
     /// Whether this run may hand the terminal back to the agents view:
     /// false only for `--no-session` runs.
     pub(crate) return_to_agents_view: bool,
+    /// The open panel was mounted by an agents-view activity line: its close hands the pane back
+    /// to the agents view instead of the dock.
+    panel_returns_to_agents_view: bool,
     client_auth: Option<crate::client_auth::ClientAuthCommandsHandle>,
     keybindings: crate::keybindings::KeybindingsManager,
     prompt_stash: std::sync::Arc<std::sync::Mutex<crate::prompt_stash::PromptStashStore>>,
@@ -352,34 +399,18 @@ pub(crate) struct SessionUi {
     /// Armed prompt round trips (one per spawned request): the headless
     /// idle and exit gates treat an in-flight submit as busy.
     prompt_in_flight: usize,
-    pub(crate) transcript_stale: bool,
-    transcript_epoch: u64,
-    backfill_compaction_count: Option<u64>,
-    backfill_leaf_id: Option<String>,
-    /// Dropping or replacing the handle aborts an obsolete backfill task. An
-    /// already-running decode finishes on the blocking pool and its result is
-    /// discarded: the aborted task never sends it, and an already-queued note
-    /// is dropped by the epoch check.
-    pub(crate) transcript_backfill: Option<tokio_util::task::AbortOnDropHandle<()>>,
-    pending_backfill: Option<usize>,
-    backfill_seam: crate::snapshot::BackfillSeam,
-    backfill_notes: mpsc::UnboundedSender<TranscriptBackfillNote>,
+    /// A compaction settled: the tray's context usage refreshes.
+    pub(crate) compaction_settled: bool,
+    pub(crate) window: window::TranscriptWindow,
+    page_notes: mpsc::UnboundedSender<window::TranscriptPageNote>,
     /// Adoption telemetry (counted into `tui exit`); `None` drops events.
     pub(crate) telemetry: Option<std::sync::Arc<dyn crate::interactive::InteractionTelemetry>>,
     scroll_adoption_emitted: bool,
     pub(crate) exit_reason: &'static str,
-    /// The §10 reattach contract: set when a `daemon_closing` update frame
-    /// arrived; the interactive loop drives the reconnect from it.
-    pub(crate) reconnect: Option<crate::daemon_client::DaemonClosingUpdate>,
-    /// The reason the daemon last announced itself closing; cleared once a fresh attach
-    /// (re)establishes the connection. An announced `shutdown` arms the bounded shutdown recovery,
-    /// so a bare session stop never routes into a reconnect.
-    pub(crate) daemon_closing_notice: Option<String>,
-    pub(crate) transport_lost: Option<String>,
+    /// The daemon connection's recovery state, written only through its transition
+    /// ([`crate::interactive::reconnect::Connection::on`]).
+    pub(crate) connection: crate::interactive::reconnect::Connection,
     pub(crate) pending_rebind: Option<String>,
-    /// The re-attach window expired: dispatch is blocked and submits
-    /// surface the error instead of leaving the UI on a silent spinner.
-    pub(crate) reconnection_failed: Option<String>,
     pub(crate) exit_guard: crate::exit_guard::ExitGuard,
     /// The armed double-Escape action: "tree" or "clear", taken by the
     /// second press inside the 500ms window.
@@ -397,6 +428,9 @@ pub(crate) struct SessionUi {
     /// The attached snapshot's bash slot state, consumed by the next
     /// transcript rebuild: a same-session resync runs the `bashFinished` edge off it.
     resync_bash: Option<ResyncBash>,
+    /// The attached snapshot's `isCompacting`, consumed by the next
+    /// transcript rebuild: a compaction in flight keeps its loader.
+    attach_compacting: Option<bool>,
     /// The LAST HUMAN PROMPT's wall-clock time (unix ms) from the attach snapshot's newest user
     /// message: the rebuilt loader anchors its elapsed clock here (operator ruling 2026-09-28: the
     /// waiting/executing timer never resets on a view transition).
@@ -426,6 +460,7 @@ pub(crate) struct SessionUi {
     pub(crate) copies: Vec<String>,
     pub(crate) pressed_hyperlink: Option<String>,
     pub(crate) left_mouse_dragged: bool,
+    dismissed_selection_on_press: bool,
     /// Links opened by clicks this run (headless runs have no terminal to
     /// hand a browser to; the verifier reads these).
     pub(crate) opened_urls: Vec<String>,
@@ -484,7 +519,18 @@ impl SessionUi {
         std::mem::take(&mut self.trim_after_frame)
     }
 
-    /// Hand the keyboard focus to the compact dock on its selected group (operator ruling
+    /// The chat surface's OSC 7501 report: working while a turn or the
+    /// run it belongs to is in flight, including a pending provider retry,
+    /// or while a compaction runs; else the remembered outcome or idle.
+    pub(crate) fn program_status(&self, view: &AgentView) -> crate::program_status::Status {
+        if self.turn_active || self.run_open || view.retry.is_some() || view.compaction.is_some() {
+            crate::program_status::Status::Working
+        } else {
+            self.settled.unwrap_or(crate::program_status::Status::Idle)
+        }
+    }
+
+    /// Hand the keyboard focus to the dock on its selected group (operator ruling
     /// 2026-09-26: leaving a panel lands on the panel's own dock item, never the prompt bar).
     fn focus_activity_dock(&mut self, view: &mut AgentView) {
         self.subagents_focused = true;

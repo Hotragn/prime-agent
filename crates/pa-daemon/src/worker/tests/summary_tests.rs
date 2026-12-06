@@ -71,6 +71,18 @@ fn sender_child_edge_decides_the_relationship_label() {
 }
 
 #[test]
+fn the_decision_child_flag_reaches_the_summary() {
+    let plain = SessionCore::test_core(None, "/tmp".to_string());
+    assert_eq!(session_summary(&plain, inputs()).decision_child, None);
+    let mut decision = SessionCore::test_core(None, "/tmp".to_string());
+    decision.decision_child = true;
+    let summary = session_summary(&decision, inputs());
+    assert_eq!(summary.decision_child, Some(true));
+    let wire = serde_json::to_value(&summary).expect("wire");
+    assert_eq!(wire["decisionChild"], json!(true));
+}
+
+#[test]
 fn summary_lifecycle_is_message_based() {
     let empty = SessionCore::test_core(None, "/tmp".to_string());
     assert_eq!(session_summary(&empty, inputs()).lifecycle, "draft");
@@ -258,6 +270,69 @@ fn pathless_summary_usage_folds_the_in_memory_entries() {
     );
 }
 
+/// #4: a resumed session's summary counts the tool calls its file already
+/// holds, so a revived child's `toolUseCount` never resets (TS counts a
+/// run-less child's assistant tool calls).
+#[tokio::test]
+async fn a_resumed_sessions_summary_counts_its_persisted_tool_calls() {
+    let dir = std::env::temp_dir().join(format!("pa-worker-tools-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tool-count.jsonl");
+    let header = json!({
+        "type": "session", "version": 3, "id": "tool-count",
+        "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "/tmp",
+    });
+    let user = json!({
+        "type": "message", "id": "u1", "parentId": null,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "message": { "role": "user", "content": "run it" },
+    });
+    let tools = json!({
+        "type": "message", "id": "a1", "parentId": "u1",
+        "timestamp": "2026-01-01T00:00:01.000Z",
+        "message": {
+            "role": "assistant",
+            "content": [
+                { "type": "toolCall", "toolCallId": "t1", "name": "bash", "arguments": {} },
+                { "type": "toolCall", "toolCallId": "t2", "name": "edit", "arguments": {} },
+            ],
+            "provider": "p", "model": "m", "stopReason": "toolUse",
+        },
+    });
+    std::fs::write(&path, format!("{header}\n{user}\n{tools}\n")).unwrap();
+    let config = WorkerConfig {
+        socket_path: dir.join("worker.sock"),
+        supervisor_socket_path: std::path::PathBuf::new(),
+        token: "token".to_string(),
+        worker_instance_id: String::new(),
+        active_session_id: "tool-count".to_string(),
+        agent_dir: dir.join("agent"),
+        recovery_journal_path: dir.join("recovery.jsonl"),
+        telemetry_disabled: None,
+        script: Some(json!({ "responses": [] })),
+    };
+    let worker = Worker::new(config, None);
+    let resumed = worker
+        .dispatch(
+            "create",
+            &json!({
+                "cwd": "/tmp",
+                "sessionPath": path,
+                "name": "resumed",
+            }),
+        )
+        .await;
+    assert!(resumed.success, "resume failed: {resumed:?}");
+    let state = worker.dispatch("get_state", &json!({})).await;
+    assert!(state.success, "get_state failed: {state:?}");
+    assert_eq!(
+        state.data.unwrap_or(Value::Null)["toolUseCount"],
+        json!(2),
+        "the resumed summary counts the persisted tool calls"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn display_ids_are_twelve_hex() {
     let id = crate::util::new_display_id();
@@ -266,12 +341,8 @@ fn display_ids_are_twelve_hex() {
 }
 
 /// The summary carries the live note, and the next run's boundaries clear it.
-#[allow(clippy::await_holding_lock)] // the faux registry is process-global: the guard must span the async flow
 #[tokio::test]
 async fn summary_carries_the_live_note_until_the_run_boundaries_clear_it() {
-    let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("pa-worker-note-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = WorkerConfig {
@@ -308,11 +379,10 @@ async fn summary_carries_the_live_note_until_the_run_boundaries_clear_it() {
         .as_ref()
         .expect("the faux worker runs the real engine");
     let notes = engine
+        .built_handles()
+        .expect("the built session mirrored its note store")
         .progress_notes
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .expect("the built session mirrored its note store");
+        .clone();
     assert!(
         notes.note("running tests", 0).accepted,
         "the fresh store accepts the injected note"
@@ -337,4 +407,105 @@ async fn summary_carries_the_live_note_until_the_run_boundaries_clear_it() {
         summary.get("progressNote").is_none(),
         "the run boundary cleared the note: {summary:?}"
     );
+}
+
+/// Every `get_state` summary now carries the owed background-completion
+/// count.
+///
+/// This is a deliberate wire-shape change: the field was absent from
+/// `get_state`, and an ordinary child's settle watcher could not see a
+/// detached cell or a queued completion, so the child settled
+/// done/no-reply while the work was still landing. The count rides every
+/// read. The zero case is pinned too, so dropping the insertion fails here.
+#[allow(clippy::await_holding_lock)] // faux registry is process-global for this worker flow
+#[tokio::test]
+async fn get_state_reports_owed_background_completions_on_every_read() {
+    let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!(
+        "pa-worker-background-jobs-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let worker = std::sync::Arc::new(Worker::new(
+        WorkerConfig {
+            socket_path: dir.join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "background-jobs".to_string(),
+            agent_dir: dir.join("agent"),
+            recovery_journal_path: dir.join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({ "engine": "faux", "responses": ["ready"] })),
+        },
+        None,
+    ));
+    let created = worker
+        .dispatch("create", &json!({ "noSession": true, "cwd": "/tmp" }))
+        .await;
+    assert!(created.success, "create failed: {created:?}");
+    worker.core.lock().unwrap().steering.push_back(QueuedItem {
+        message: "cell completion".to_string(),
+        priority: QueuePriority::Background,
+        preview: None,
+        custom_message: Some(json!({
+            "customType": pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE,
+            "details": {
+                "class": pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
+                "coversCellDone": true,
+            },
+        })),
+        agent_message: None,
+        queue_key: None,
+        admission_id: None,
+        images: Vec::new(),
+        done: None,
+        queue_visible: false,
+        policy: TurnPolicy::Injected,
+        forced_batch: false,
+    });
+
+    let ordinary = worker.dispatch("get_state", &json!({})).await;
+    assert!(ordinary.success, "get_state failed: {ordinary:?}");
+    assert_eq!(
+        ordinary.data.as_ref().unwrap_or(&Value::Null)["pendingBackgroundCompletions"],
+        json!(1),
+        "ordinary summaries carry the queued cell completion"
+    );
+    // The factory task observation opts in to the wider aggregate; ordinary
+    // summaries do not carry it.
+    assert!(
+        ordinary
+            .data
+            .as_ref()
+            .unwrap_or(&Value::Null)
+            .get("outstandingBackgroundJobs")
+            .is_none(),
+        "only the factory task observation reports outstanding jobs"
+    );
+    let observed = worker
+        .dispatch("get_state", &json!({ "taskObservation": "factory" }))
+        .await;
+    assert_eq!(
+        observed.data.as_ref().unwrap_or(&Value::Null)["outstandingBackgroundJobs"],
+        json!(1),
+        "the opt-in reports the pending completion delivery"
+    );
+    // The handler reads the summary and the count under one core guard; the
+    // locked variant must not re-lock it (that would deadlock here).
+    let core = worker.core.lock().unwrap();
+    assert_eq!(worker.outstanding_background_jobs_locked(&core), 1);
+    drop(core);
+    // The zero case: the field is present with 0, so a dropped insertion
+    // fails this assertion instead of silently returning the old shape.
+    worker.core.lock().unwrap().steering.clear();
+    let idle = worker.dispatch("get_state", &json!({})).await;
+    assert_eq!(
+        idle.data.as_ref().unwrap_or(&Value::Null)["pendingBackgroundCompletions"],
+        json!(0),
+        "the field is always present, zero included"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

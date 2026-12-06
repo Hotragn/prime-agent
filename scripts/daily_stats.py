@@ -49,9 +49,30 @@ def build_query(day):
     }
 
 
+def _safe_keys(mapping):
+    """Return bounded, identifier-only key names without ever logging values."""
+    names = []
+    for key in sorted(str(k) for k in mapping.keys())[:12]:
+        cleaned = "".join(ch for ch in key if ch.isalnum() or ch in ("_", "-"))
+        names.append(cleaned[:32] or "?")
+    return names
+
+
+def _describe_shape(value):
+    """Describe only JSON container types and key names, never response values."""
+    if isinstance(value, dict):
+        return f"dict(keys={_safe_keys(value)})"
+    if isinstance(value, list):
+        inner = type(value[0]).__name__ if value else "empty"
+        return f"list(len={len(value)}, first={inner})"
+    return type(value).__name__
+
+
 def parse_results(response, day):
     if not isinstance(response, dict):
-        raise ReportError("PostHog returned an unexpected response shape.")
+        raise ReportError(
+            f"PostHog returned an unexpected response shape ({_describe_shape(response)})."
+        )
     if response.get("error"):
         raise ReportError("PostHog returned a query error.")
     status = response.get("query_status")
@@ -60,24 +81,55 @@ def parse_results(response, day):
         raise ReportError("PostHog query has not completed successfully.")
     results = response.get("results")
     if not isinstance(results, list) or len(results) != len(METRICS):
-        raise ReportError("PostHog did not return all six metric series.")
+        raise ReportError(
+            f"PostHog did not return all six metric series ({_describe_shape(results)})."
+        )
     required = {day - timedelta(days=offset) for offset in (0, 1, 7, 30)}
     by_metric = {}
-    for result in results:
-        if not isinstance(result, dict) or not isinstance(result.get("action"), dict):
-            raise ReportError("PostHog returned an unexpected metric shape.")
-        action = result.get("action", {})
-        order = action.get("order")
+    for index, raw_result in enumerate(results):
+        result = raw_result[0] if (isinstance(raw_result, list) and len(raw_result) == 1) else raw_result
+        if not isinstance(result, dict):
+            raise ReportError(
+                f"PostHog returned an unexpected metric shape "
+                f"(index={index}, item={_describe_shape(raw_result)})."
+            )
+        action = result.get("action")
+        if action is not None and not isinstance(action, dict):
+            raise ReportError(
+                f"PostHog returned an unexpected metric shape "
+                f"(index={index}, item={_describe_shape(raw_result)}, "
+                f"action={_describe_shape(action)})."
+            )
+        if action is None and ("order" not in result or "custom_name" not in result):
+            raise ReportError(
+                f"PostHog returned an unexpected metric shape "
+                f"(index={index}, item={_describe_shape(raw_result)}, "
+                f"action={_describe_shape(action)})."
+            )
+        if isinstance(action, dict):
+            if "order" in result and "order" in action and result["order"] != action["order"]:
+                raise ReportError("PostHog metric series order is missing or invalid.")
+            if ("custom_name" in result and "custom_name" in action and
+                    result["custom_name"] != action["custom_name"]):
+                raise ReportError("PostHog metric series is duplicated or mislabeled.")
+            order = action["order"] if "order" in action else result.get("order")
+            custom_name = (
+                action["custom_name"] if "custom_name" in action else result.get("custom_name")
+            )
+        else:
+            order = result.get("order")
+            custom_name = result.get("custom_name")
         if type(order) is not int or not 0 <= order < len(METRICS):
             raise ReportError("PostHog metric series order is missing or invalid.")
         name = METRICS[order]
-        if name in by_metric or action.get("custom_name") != name:
+        if name in by_metric or custom_name != name:
             raise ReportError("PostHog metric series is duplicated or mislabeled.")
-        expected = build_query(day)["series"][order]
-        if (action.get("id") != expected["event"] or
-                action.get("math") != expected["math"] or
-                action.get("math_property") != expected.get("math_property")):
-            raise ReportError("PostHog returned an unexpected aggregation.")
+        if isinstance(action, dict):
+            expected = build_query(day)["series"][order]
+            if (action.get("id") != expected["event"] or
+                    action.get("math") != expected["math"] or
+                    action.get("math_property") != expected.get("math_property")):
+                raise ReportError("PostHog returned an unexpected aggregation.")
         days, values = result.get("days", []), result.get("data", [])
         if (not isinstance(days, list) or not isinstance(values, list) or
                 len(days) != len(values) or not days):
@@ -115,7 +167,7 @@ def change(current, previous, *, percentage_points=False):
     else:
         delta, unit = (current / previous - 1) * 100, "%"
     delta = round(delta, 1)
-    arrow = "↑" if delta > 0 else "↓" if delta < 0 else "→"
+    arrow = "🟢 ↑" if delta > 0 else "🔴 ↓" if delta < 0 else "→"
     return f"{arrow} {abs(delta):.1f}{unit}"
 
 
@@ -148,10 +200,7 @@ def render_report(points, day):
     lines.append(f"• *Run success rate: {rate}* · "
                  f"{change(rates[day], rates[yesterday], percentage_points=True)} vs yesterday · "
                  f"{change(rates[day], rates[last_week], percentage_points=True)} vs last week")
-    lines.extend([f"<{DASHBOARD_URL}|Open dashboard>",
-                  "Active users count anonymous installations with a completed run. "
-                  "Tokens are recorded usage, including cache; they do not measure cost. "
-                  "Test accounts and known benchmarks are excluded."])
+    lines.extend(["", f"<{DASHBOARD_URL}|Open dashboard>"])
     return "\n".join(lines)
 
 
@@ -205,7 +254,13 @@ def main():
                     "refresh": "force_blocking", "async": False,
                 }, token=token, service="PostHog"))
             text = render_report(parse_results(response, day), day)
-            args.output.write_text(json.dumps({"text": text, "unfurl_links": False,
+            metrics, dashboard = text.rsplit("\n\n", 1)
+            blocks = [
+                {"type": "section", "text": {"type": "mrkdwn", "text": metrics}},
+                {"type": "divider"},
+                {"type": "section", "text": {"type": "mrkdwn", "text": dashboard}},
+            ]
+            args.output.write_text(json.dumps({"text": text, "blocks": blocks, "unfurl_links": False,
                                                 "unfurl_media": False}))
             print("Report prepared and validated. Metric values were not logged.")
         elif args.command == "send":

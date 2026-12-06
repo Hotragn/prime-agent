@@ -1,25 +1,28 @@
 //! The `ipython` tool-call card: a fixed collapsed summary line (marker,
-//! language, preview, line counts, duration, error name), plus in expanded
+//! language, preview, line counts, duration, error name), per-file edit
+//! summaries (with diff rows when edit diffs expand), plus in expanded
 //! mode the full cell source and output. The top line never changes with
 //! expansion, so toggling detail never shifts the layout.
 
+mod diffs;
 mod output;
 
+use diffs::render_diffs;
 use output::render_output;
 use serde_json::Value;
 
 use super::ipython_details::{
-    format_duration, is_agent_message_receipt, is_edit_confirmation, parse_sent_agent_message,
-    read_background_shell, BackgroundShell, BashCommands, IpythonDetails, IpythonError,
+    format_duration, is_agent_message_receipt, is_edit_confirmation, is_end_turn_cell,
+    read_background_shell, transcript_reads_summary, BackgroundShell, BashCommands, IpythonDetails,
+    IpythonError,
 };
 use super::layout::RowOutput;
 use super::{highlight, ToolCallCard};
-use crate::chat::Detail;
+use crate::chat::{ChatEntry, Detail};
 use crate::code_preview::{
     parse_ipython_bash_cell, preview_bash_command, preview_ipython_code, python_statement_lines,
     CodePreviewLanguage,
 };
-use crate::custom_message::AgentMessageDirection;
 use crate::error_summary::{normalize_error_details, summarize_error_details};
 use crate::theme::{Theme, ThemeColor};
 use crate::width::{str_width, truncate_line, wrap_line};
@@ -39,6 +42,13 @@ enum CardStatus {
 
 impl CardStatus {
     fn of(card: &ToolCallCard, details: &IpythonDetails) -> CardStatus {
+        // An interrupted cell never renders as a success: a settled
+        // straggler's kept partial can still carry a background shell
+        // whose exit code reads Done, and the aborted stamp is the
+        // truth the exit code never saw.
+        if card.aborted {
+            return CardStatus::Aborted;
+        }
         let result = card.result.as_ref();
         let is_error = result.is_some_and(|r| r.is_error);
         if !card.result_partial {
@@ -99,49 +109,140 @@ fn cell_code(card: &ToolCallCard) -> &str {
         .unwrap_or_default()
 }
 
-/// Render the ipython cell card: the fixed summary line, then the expanded
-/// code and output rows when conversation detail is `all`.
+/// Whether the card is a bare `rlm.end_turn()` cell: turn bookkeeping that
+/// renders no rows (and so takes no spacing) unless it failed.
+pub(crate) fn renders_nothing(card: &ToolCallCard) -> bool {
+    let details = card.result.as_ref().map_or_else(
+        || IpythonDetails::parse(&Value::Null),
+        |result| IpythonDetails::parse(&result.details),
+    );
+    is_hidden_end_turn(card, cell_code(card).trim_end(), &details)
+}
+
+fn is_hidden_end_turn(card: &ToolCallCard, code: &str, details: &IpythonDetails) -> bool {
+    // A failed or aborted end_turn keeps its card: the error is the news.
+    is_end_turn_cell(code)
+        && !matches!(
+            CardStatus::of(card, details),
+            CardStatus::Error | CardStatus::Aborted
+        )
+}
+
+/// Render the ipython cell card: the fixed summary line, the edit
+/// summaries, then the expanded code and output rows when the card's
+/// `detail` is `all`. Edit diff rows show when `edit_diffs` is set (the
+/// conversation level's, or a click on the card's diff summary). A bare
+/// `rlm.end_turn()` cell renders no rows.
 #[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub fn render(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
+    level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
 ) -> Vec<Line> {
     let mut lines = RowOutput::paint();
-    layout(card, frame, detail, theme, width, show_images, &mut lines);
+    layout(
+        card,
+        frame,
+        detail,
+        level,
+        edit_diffs,
+        theme,
+        width,
+        show_images,
+        &mut lines,
+    );
     lines.into_lines()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
 pub(super) fn count(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
+    level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
 ) -> usize {
     let mut lines = RowOutput::count();
-    layout(card, frame, detail, theme, width, show_images, &mut lines);
+    layout(
+        card,
+        frame,
+        detail,
+        level,
+        edit_diffs,
+        theme,
+        width,
+        show_images,
+        &mut lines,
+    );
     lines.len()
 }
 
+/// The card's rows that hold its edit summaries and diff rows (the click
+/// target that toggles the diff rows); empty when the cell edited nothing.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the card render inputs plus its own edit-diff toggle"
+)]
+pub(crate) fn edit_diff_rows(
+    card: &ToolCallCard,
+    frame: usize,
+    detail: Detail,
+    level: Detail,
+    edit_diffs: bool,
+    theme: &Theme,
+    width: usize,
+    show_images: bool,
+) -> std::ops::Range<usize> {
+    layout(
+        card,
+        frame,
+        detail,
+        level,
+        edit_diffs,
+        theme,
+        width,
+        show_images,
+        &mut RowOutput::count(),
+    )
+}
+
+// The paint/count sink rides beside the render inputs so all traversals
+// share this single layout, which returns the edit-diff rows' range.
+#[allow(clippy::too_many_arguments)]
 fn layout(
     card: &ToolCallCard,
     frame: usize,
     detail: Detail,
+    level: Detail,
+    edit_diffs: bool,
     theme: &Theme,
     width: usize,
     show_images: bool,
     lines: &mut RowOutput,
-) {
+) -> std::ops::Range<usize> {
     let code = cell_code(card).trim_end();
     let details = card.result.as_ref().map_or_else(
         || IpythonDetails::parse(&Value::Null),
         |result| IpythonDetails::parse(&result.details),
     );
+    if is_hidden_end_turn(card, code, &details) {
+        return 0..0;
+    }
     let background = card
         .result
         .as_ref()
@@ -158,18 +259,22 @@ fn layout(
             code,
         )
     });
-    // TS renders the sent-message receipt rows even when the cell is
-    // collapsed; the body opens up only when expanded.
-    if !detail.tool_output_expanded() {
-        render_sent_agent_messages(lines, &details, false, theme, width);
-        return;
+    // Edit summaries and transcript reads show even when the cell is
+    // collapsed; code and output open up only when expanded. Sent agent
+    // messages render no receipt rows: messaging stays out of the terminal.
+    let expanded = detail.tool_output_expanded();
+    let has_code = expanded && render_code(lines, code, theme, width);
+    let diff_rows = render_diffs(lines, &details.diffs, has_code, edit_diffs, theme, width);
+    render_inbox_messages(lines, &details, level, theme, width);
+    render_transcript_reads(lines, &details, expanded, theme, width);
+    if !expanded {
+        return diff_rows;
     }
-    let has_code = render_code(lines, code, theme, width);
-    render_sent_agent_messages(lines, &details, true, theme, width);
     render_output(card, &details, lines, has_code, show_images, theme, width);
     // Image blocks render below the card when shown (TS adds these rows
     // for every tool shell).
     lines.images(card.result.as_ref(), show_images, theme);
+    diff_rows
 }
 
 /// The fixed marker + summary line (TS `collapsedLine`).
@@ -214,6 +319,7 @@ fn collapsed_line(
     };
 
     let mut parts: Vec<Line> = Vec::new();
+    let mut preview_index: Option<usize> = None;
     let mut marker = marker;
     marker.push(Span::raw(" "));
     marker.push(Span::styled(language_label, muted));
@@ -221,12 +327,14 @@ fn collapsed_line(
     if let Some(bash) = dominant {
         let preview = preview_bash_command(&bash.first);
         if !preview.text.is_empty() {
+            preview_index = Some(parts.len());
             parts.push(vec![Span::styled(preview.text, dim)]);
         }
         if bash.count > 1 {
             parts.push(vec![Span::styled(format!("+{} more", bash.count - 1), dim)]);
         }
     } else if !preview.text.is_empty() {
+        preview_index = Some(parts.len());
         parts.push(vec![Span::styled(preview.text, dim)]);
     } else if !card.started {
         parts.push(vec![Span::styled("waiting for code".to_string(), dim)]);
@@ -234,6 +342,7 @@ fn collapsed_line(
     if let Some(counts) = line_counts(card, details, code) {
         parts.push(vec![Span::styled(counts, dim)]);
     }
+    let mut live_timer = false;
     if let Some(duration) = details.duration_ms {
         let label = if background.is_some() {
             format!("cell {}", format_duration(duration))
@@ -241,6 +350,16 @@ fn collapsed_line(
             format_duration(duration)
         };
         parts.push(vec![Span::styled(label, dim)]);
+    } else if let Some(started) = card
+        .started_at
+        .filter(|_| card.ended_at.is_none() || card.aborted)
+    {
+        let elapsed = card.ended_at.unwrap_or_else(std::time::Instant::now) - started;
+        parts.push(vec![Span::styled(
+            format_duration(elapsed.as_millis() as f64),
+            dim,
+        )]);
+        live_timer = card.ended_at.is_none();
     }
     if !card.result_partial {
         let error_name = details
@@ -255,6 +374,38 @@ fn collapsed_line(
     if let Some(exit_code) = background.and_then(|shell| shell.exit_code) {
         if exit_code != 0 {
             parts.push(vec![Span::styled(format!("exit {exit_code}"), error)]);
+        }
+    }
+
+    // The live timer is only useful on screen, but the summary clips
+    // from the right and the duration slot clips first: while the cell
+    // runs, the code preview gives the ticking duration room by
+    // shortening (or, if it cannot fit at all, dropping) itself. The
+    // settled card keeps its established layout — `durationMs` lands
+    // in the same slot, clipped exactly as before.
+    if live_timer {
+        let separator_width = str_width(" \u{00b7} ");
+        let used = parts
+            .iter()
+            .map(|p| crate::width::line_width(p))
+            .sum::<usize>()
+            + separator_width * parts.len().saturating_sub(1)
+            + 1;
+        if used > width {
+            let excess = used - width;
+            match preview_index {
+                Some(index) if crate::width::line_width(&parts[index]) > excess => {
+                    let part = &mut parts[index];
+                    let target = crate::width::line_width(part) - excess;
+                    if let Some(span) = part.first_mut() {
+                        span.content = crate::width::truncate_to_width(&span.content, target, "");
+                    }
+                }
+                Some(index) => {
+                    parts.remove(index);
+                }
+                None => {}
+            }
         }
     }
 
@@ -449,58 +600,67 @@ fn render_code(lines: &mut RowOutput, code: &str, theme: &Theme, width: usize) -
     true
 }
 
-/// TS `renderSentAgentMessages`: one summary row per sent receipt, the
-/// `╰─`-guttered body only in the expanded view (the TS sent rows are
-/// the receipt summary alone).
-fn render_sent_agent_messages(
+/// The messages the cell's `rlm.inbox.read` calls returned, each through the
+/// transcript row renderer of the notice it replaced. The transcript itself
+/// renders no mail rows; an explicit read shows what the model read, and its
+/// bodies follow the conversation level.
+fn render_inbox_messages(
+    lines: &mut RowOutput,
+    details: &IpythonDetails,
+    level: Detail,
+    theme: &Theme,
+    width: usize,
+) {
+    use crate::custom_message::{geometry, injected_prompt, render};
+    let leading = level.tool_output_expanded();
+    for entry in &details.inbox_messages {
+        match entry {
+            ChatEntry::AgentMessage(row) => lines.rows(
+                || geometry::agent_message_row_count(row, level, theme, width, leading),
+                || render::render_agent_message(row, level, theme, width, leading),
+            ),
+            ChatEntry::ShellCompletion(row) => lines.rows(
+                || geometry::shell_completion_row_count(row, level, width, leading),
+                || render::render_shell_completion(row, level, theme, width, leading),
+            ),
+            ChatEntry::InjectedPrompt(row) => lines.rows(
+                || injected_prompt::count_injected_prompt(row, level, theme, width, leading),
+                || injected_prompt::render_injected_prompt(row, level, theme, width, leading),
+            ),
+            ChatEntry::CustomPanel(row) => lines.rows(
+                || geometry::custom_panel_row_count(row, theme, width),
+                || render::render_custom_panel(row, theme, width),
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// One summary row for the cell's `rlm.session.messages` reads; the expanded
+/// view sets it off from the code.
+fn render_transcript_reads(
     lines: &mut RowOutput,
     details: &IpythonDetails,
     expanded: bool,
     theme: &Theme,
     width: usize,
 ) {
-    for sent in &details.sent_agent_messages {
-        let Some(sent) = parse_sent_agent_message(sent) else {
-            continue;
-        };
+    if let Some(summary) = transcript_reads_summary(&details.transcript_reads) {
         if expanded {
             lines.blank();
         }
-        let direction = if sent.delivered {
-            AgentMessageDirection::Sent
-        } else {
-            AgentMessageDirection::Queued
-        };
-        // TS: truncateToWidth(summary, max(1, width - 1), "…") then the
-        // one-space `addPlain` margin.
         lines.push(|| {
-            let summary = crate::custom_message::render::agent_message_summary_line(
-                direction,
-                &sent.counterpart,
-                theme,
-            );
-            let mut row: Line = vec![Span::raw(" ")];
-            row.extend(truncate_line(
-                &summary,
-                width.saturating_sub(1).max(1),
-                "\u{2026}",
-            ));
-            row
+            let row: Line = vec![
+                Span::raw(" "),
+                Span::styled(
+                    "\u{2261} transcript".to_string(),
+                    theme.fg_style(ThemeColor::Muted),
+                ),
+                Span::styled(" \u{b7} ".to_string(), theme.fg_style(ThemeColor::Dim)),
+                Span::styled(summary, theme.fg_style(ThemeColor::Dim)),
+            ];
+            truncate_line(&row, width, "\u{2026}")
         });
-        if expanded {
-            if lines.is_counting() {
-                lines.add_count(crate::custom_message::agent_message_body_count(
-                    &sent.message,
-                    width,
-                ));
-            } else {
-                for row in
-                    crate::custom_message::render::agent_message_body(&sent.message, theme, width)
-                {
-                    lines.push(|| row);
-                }
-            }
-        }
     }
 }
 

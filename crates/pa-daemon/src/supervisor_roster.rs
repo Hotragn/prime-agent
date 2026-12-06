@@ -2,7 +2,7 @@
 //! roster deltas, the stop-path passivation, and the `roster_update` pushes subscribers receive.
 
 use serde_json::Map;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +15,6 @@ use crate::lease::canonical_session_path;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::registry::ResidentWorker;
 use crate::supervisor::{ClientRouting, Supervisor, ROUTE_TIMEOUT_MS};
-use crate::supervisor_roster_seed::family_descends_from;
 
 /// `worker_roster_delta`'s parsed frame. `sequence` feeds the stale-delta
 /// gate (the per-worker watermark drops a delayed older snapshot);
@@ -136,6 +135,79 @@ impl Supervisor {
         }
         self.push_roster_update(changed, removed_ids);
         response_success(Some(command_id), type_name, None)
+    }
+
+    /// `worker_usage`: one usage row a worker persisted. The report is
+    /// authenticated like a roster delta; the ledger dedupes it by entry id,
+    /// then every roster row whose total moved (the session's and each
+    /// ancestor's, a passive parent's included) is re-stamped and pushed.
+    pub(crate) async fn handle_worker_usage(
+        self: &Arc<Self>,
+        command_id: &str,
+        type_name: &str,
+        worker_token: &str,
+        session_id: &str,
+        entry_id: &str,
+        usage: pa_types::ai::Usage,
+    ) -> DaemonResponse {
+        if self.registry.find_by_token(worker_token).await.is_none() {
+            return response_failure(
+                Some(command_id),
+                type_name,
+                "Worker authentication failed",
+                None,
+            );
+        }
+        // The id names a shard file: a durable session id is one plain file stem.
+        if session_id.is_empty() || session_id.starts_with('.') || session_id.contains(['/', '\\'])
+        {
+            return response_failure(Some(command_id), type_name, "Invalid session id", None);
+        }
+        let ledger = Arc::clone(&self.usage_ledger);
+        let (session_id, entry_id) = (session_id.to_string(), entry_id.to_string());
+        let recorded =
+            tokio::task::spawn_blocking(move || ledger.record(&session_id, &entry_id, usage)).await;
+        match recorded {
+            Ok(Ok(moved)) => {
+                self.push_spend(&moved);
+                response_success(Some(command_id), type_name, None)
+            }
+            Ok(Err(error)) => {
+                response_failure(Some(command_id), type_name, &format!("{error:#}"), None)
+            }
+            Err(error) => response_failure(Some(command_id), type_name, &error.to_string(), None),
+        }
+    }
+
+    /// Bring the shards of a session and every descendant the spawn ledger
+    /// recorded up to their transcripts (off the async runtime): a
+    /// registration (lost reports), a stop (a crash between an append and
+    /// its report), and a sweep or delete about to unlink transcripts.
+    /// Returns the sessions whose totals moved; the caller pushes their rows,
+    /// together with any row change of its own.
+    pub(crate) async fn reconcile_usage(self: &Arc<Self>, session_file: &Path) -> Vec<String> {
+        let ledger = Arc::clone(&self.usage_ledger);
+        let file = session_file.to_path_buf();
+        match tokio::task::spawn_blocking(move || ledger.reconcile_family(&file)).await {
+            Ok(Ok(moved)) => moved,
+            Ok(Err(error)) => {
+                self.log_line(&format!("usage ledger reconcile failed: {error:#}"));
+                Vec::new()
+            }
+            Err(error) => {
+                self.log_line(&format!("usage ledger reconcile failed: {error}"));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Re-stamp and push the roster rows of the sessions whose totals moved.
+    pub(crate) fn push_spend(&self, moved: &[String]) {
+        if moved.is_empty() {
+            return;
+        }
+        let changed = self.roster.lock().unwrap().restamp_spend(moved);
+        self.push_roster_update(changed, Vec::new());
     }
 
     /// Test-support arm: production paths write through the sequence-gated
@@ -268,22 +340,29 @@ impl Supervisor {
             roster.forget_worker_sequences(worker_id);
             (owned, unowned_at_start)
         };
+        // The worker is gone: rows it persisted but never reported reconcile
+        // before its rows settle.
+        let owned_files: HashSet<PathBuf> = owned
+            .iter()
+            .filter_map(|entry| entry.summary.get("sessionFile").and_then(Value::as_str))
+            .map(PathBuf::from)
+            .collect();
+        let mut moved = Vec::new();
+        for file in owned_files {
+            moved.extend(self.reconcile_usage(&file).await);
+        }
         // The stopping worker's family view — live edges and surviving
         // resident roots — decides each subagent row's fate; a ledger
         // failure degrades to an empty view.
-        let ledger_view = self.live_edges_and_parents().await;
-        let empty_view: (
-            Vec<crate::rlm_ledger::RlmLedgerEdge>,
-            HashMap<PathBuf, PathBuf>,
-        ) = (Vec::new(), HashMap::new());
-        let (_, parent_by_child) = ledger_view.as_ref().unwrap_or(&empty_view);
         let roots = self.roster_seed_roots().await;
-        // The stop's own ledger event: an RLM delete tombstoned its child
-        // before the stop began, and the shutdown route was the
-        // transcript's flush barrier, so the fold beside the ledger view
-        // reads the final bucket - the later capture amendment yields the
-        // same value, so no second push follows it.
-        let bucket_fold = self.deleted_descendant_usage_bucket().await;
+        let ledger_view: Option<HashSet<PathBuf>> = self
+            .rlm_spawn_ledger_for(None)
+            .await
+            .ok()
+            .and_then(|ledger| ledger.family_edges(roots).ok())
+            .map(|edges| edges.into_iter().map(|edge| edge.child.into()).collect());
+        let empty_view = HashSet::new();
+        let anchored_children = ledger_view.as_ref().unwrap_or(&empty_view);
         // The ledger/roots awaits opened a late-write window. Only
         // rows that carry the STOPPED generation settle here: the
         // stopped worker's own in-flight delta can have written a row
@@ -300,22 +379,15 @@ impl Supervisor {
             .registry
             .get(worker_id)
             .await
-            .is_some_and(|resident| !resident.route_state().retired);
+            .is_some_and(|resident| !resident.route_state().retired());
         if replacement_live {
+            self.push_spend(&moved);
             return;
         }
         let mut changed = Vec::new();
         let mut removed = Vec::new();
         {
             let mut roster = self.roster.lock().unwrap();
-            // The refreshed bucket applies FIRST: the settle loop's
-            // passivated rewrites then attach the new value at store
-            // time, and the rewritten rows ship in this same push - the
-            // child's removal and its parent's new bucket together, with
-            // no frame in between where the spend dips.
-            if let Some((ticket, bucket)) = bucket_fold {
-                changed.extend(roster.set_deleted_descendant_usage(ticket, bucket));
-            }
             let mut settle: Vec<AgentRosterEntry> = owned;
             for late in roster.entries_for_worker(worker_id).into_iter().cloned() {
                 if !settle
@@ -346,11 +418,7 @@ impl Supervisor {
                         .get("sessionFile")
                         .and_then(Value::as_str)
                         .is_some_and(|file| {
-                            parent_by_child
-                                .get(&canonical_session_path(Path::new(file)))
-                                .is_some_and(|parent| {
-                                    family_descends_from(parent_by_child, parent, &roots)
-                                })
+                            anchored_children.contains(&canonical_session_path(Path::new(file)))
                         });
                 if !ephemeral && entry.queued_child != Some(true) && anchored {
                     let passivated =
@@ -364,7 +432,7 @@ impl Supervisor {
             // The seeded unowned rows outlived their departed root and
             // flashed as top-level rows: settle them with the same anchor
             // verdict as the owned rows, scoped to the snapshot.
-            if ledger_view.is_ok() {
+            if ledger_view.is_some() {
                 for entry in &unowned_at_start {
                     if roster
                         .get(&entry.agent_id)
@@ -388,16 +456,19 @@ impl Supervisor {
                         .get("sessionFile")
                         .and_then(Value::as_str)
                         .is_some_and(|file| {
-                            parent_by_child
-                                .get(&canonical_session_path(Path::new(file)))
-                                .is_some_and(|parent| {
-                                    family_descends_from(parent_by_child, parent, &roots)
-                                })
+                            anchored_children.contains(&canonical_session_path(Path::new(file)))
                         });
                     if !anchored {
                         roster.delete(&entry.agent_id);
                         removed.push(entry.agent_id.clone());
                     }
+                }
+            }
+            // The rows whose totals the stop's reconcile moved ride the
+            // same push.
+            for entry in roster.restamp_spend(&moved) {
+                if !changed.iter().any(|row| row.agent_id == entry.agent_id) {
+                    changed.push(entry);
                 }
             }
         }

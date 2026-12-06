@@ -14,10 +14,7 @@ use super::protocol::ResponseData;
 /// The available-models registry over the mode's agent dir (the same resolution `set_model` uses).
 fn registry(state: &RpcState) -> pa_core::models::ModelRegistry {
     let auth = pa_core::auth::AuthStorage::create(&state.agent_dir);
-    let mut registry =
-        pa_core::models::ModelRegistry::create(auth, state.agent_dir.join("models.json"));
-    registry.load_private_authorization_from_cache();
-    registry
+    pa_core::models::ModelRegistry::create(auth, state.agent_dir.join("models.json"))
 }
 
 /// `set_model`: resolve through the available catalog, swap the live
@@ -96,9 +93,10 @@ async fn apply_model_selection(
             .await;
         handle.model.clone_from(model);
         handle.api_key.clone_from(&resolved.api_key);
-        // The turn-boundary model facts follow the switch: `model.info` and
-        // the usage estimate's context window report the model NOW running.
-        handle.engine.update_model_facts(model);
+        // The turn-boundary model facts and the system prompt follow the
+        // switch: `model.info`, the usage estimate's context window, and
+        // the next run's prompt describe the model NOW running.
+        handle.engine.update_model_facts(model).await;
         let persistence = handle.engine.session.shared_persistence();
         let mut manager = persistence.lock().await;
         let _ = manager.append_model_change(&model.provider, &model.id);
@@ -144,7 +142,6 @@ pub(crate) async fn cycle_model(state: &Arc<RpcState>) -> Result<ResponseData, S
     Ok(ResponseData::Present(json!({
         "model": next,
         "thinkingLevel": level,
-        "isScoped": false,
     })))
 }
 

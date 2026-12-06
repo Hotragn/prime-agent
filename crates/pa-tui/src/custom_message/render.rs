@@ -3,7 +3,8 @@
 //! module; compaction outcomes render through the chat status rows.
 
 use super::{
-    AgentMessageDirection, AgentMessageRow, CustomPanelRow, ShellCompletionRow, AGENT_MESSAGE_LABEL,
+    AgentMessageDirection, AgentMessageRow, CustomPanelRow, ShellCompletionOutcome,
+    ShellCompletionRow, AGENT_MESSAGE_LABEL,
 };
 use crate::chat::Detail;
 use crate::theme::{Theme, ThemeColor};
@@ -102,7 +103,8 @@ pub(crate) fn agent_message_body(message: &str, theme: &Theme, width: usize) -> 
     let mut lines: Vec<Line> = Vec::new();
     for source in message.split('\n') {
         let wrapped = wrap_text(source, text_width);
-        for line in wrapped {
+        for mut line in wrapped {
+            crate::hyperlinks::strip_osc8(&mut line);
             lines.push(line);
         }
     }
@@ -149,20 +151,13 @@ pub(crate) fn render_shell_completion(
     width: usize,
     leading: bool,
 ) -> Vec<Line> {
-    let failed = matches!(row.exit_code, Some(code) if code != 0);
-    let color = if failed {
-        theme.fg_style(ThemeColor::Error)
-    } else {
-        theme.fg_style(ThemeColor::Muted)
+    let (mark, color) = match row.outcome {
+        ShellCompletionOutcome::Finished => ("\u{2713}", theme.fg_style(ThemeColor::Muted)),
+        ShellCompletionOutcome::Stopped => ("\u{25cb}", theme.fg_style(ThemeColor::Muted)),
+        ShellCompletionOutcome::Failed => ("\u{2717}", theme.fg_style(ThemeColor::Error)),
     };
-    let label = if let (Some(code), true) = (row.exit_code, failed) {
-        format!("Background shell command failed \u{b7} exit {code}")
-    } else {
-        "Background shell command finished".to_string()
-    };
-    let mark = if failed { "\u{2717}" } else { "\u{2713}" };
     let header = truncate_line(
-        &vec![Span::styled(format!(" {mark} {label}"), color)],
+        &vec![Span::styled(format!(" {mark} {}", row.label), color)],
         width,
         "",
     );
@@ -172,11 +167,10 @@ pub(crate) fn render_shell_completion(
     }
     out.push(header);
     if detail.tool_output_expanded() {
-        out.extend(crate::branch::branch_block(
-            &vec![Span::raw(row.content.clone())],
-            theme,
-            width,
-        ));
+        let mut body =
+            crate::branch::branch_block(&vec![Span::raw(row.content.clone())], theme, width);
+        body.iter_mut().for_each(crate::hyperlinks::strip_osc8);
+        out.extend(body);
     }
     out
 }
@@ -326,8 +320,8 @@ mod tests {
     #[test]
     fn shell_completion_rows() {
         let ok = ShellCompletionRow {
-            pid: Some(4371),
-            exit_code: Some(0),
+            label: "Background shell command finished".to_string(),
+            outcome: ShellCompletionOutcome::Finished,
             content: "[bash-done pid:4371 exit:0]".to_string(),
         };
         let rows = render_shell_completion(&ok, Detail::Overview, &theme(), 60, true);
@@ -339,11 +333,27 @@ mod tests {
         assert_eq!(
             rows[1][0].style,
             theme().fg_style(ThemeColor::Muted),
-            "muted when exit 0"
+            "muted when it succeeded"
+        );
+        let stopped = ShellCompletionRow {
+            label: "Background shell command stopped \u{b7} exit 1".to_string(),
+            outcome: ShellCompletionOutcome::Stopped,
+            content: "[bash-done pid:11 exit:1 stopped:true]".to_string(),
+        };
+        let rows = render_shell_completion(&stopped, Detail::Overview, &theme(), 60, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            flat(&rows[0]),
+            " \u{25cb} Background shell command stopped \u{b7} exit 1"
+        );
+        assert_eq!(
+            rows[0][0].style,
+            theme().fg_style(ThemeColor::Muted),
+            "muted neutral tone when explicitly stopped"
         );
         let failed = ShellCompletionRow {
-            pid: Some(11),
-            exit_code: Some(2),
+            label: "Background shell command failed \u{b7} exit 2".to_string(),
+            outcome: ShellCompletionOutcome::Failed,
             content: "[bash-done pid:11 exit:2]".to_string(),
         };
         let rows = render_shell_completion(&failed, Detail::Overview, &theme(), 60, false);
@@ -360,8 +370,8 @@ mod tests {
         // The expanded body is the raw content under the branch gutter: the gutter on
         // the first content row, the four-column continuation on the blank source line.
         let row = ShellCompletionRow {
-            pid: Some(99),
-            exit_code: Some(0),
+            label: "Background shell command finished".to_string(),
+            outcome: ShellCompletionOutcome::Finished,
             content: "[bash-done pid:99 exit:0]\n\nCommand: \"printf done\"".to_string(),
         };
         let rows = render_shell_completion(&row, Detail::All, &theme(), 60, true);

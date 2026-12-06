@@ -21,18 +21,23 @@ import asyncio
 import copy
 import hashlib
 import io
-import json
 import os
 import re
 import threading
 import time
 from contextlib import AsyncExitStack
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from typing import Any, TypeVar
 
 from . import host_request
-from .mcp_base import McpToolError
+from .mcp_base import (
+    _EXPIRY_SKEW_SECONDS,
+    McpToolError,
+    _parse_result,
+    _read_auth,
+    _resolve_config_value,
+    _resolve_streamable_http,
+)
 
 __all__ = [
     "McpCredentialsUnavailable",
@@ -77,6 +82,12 @@ _MAX_TOOL_SEARCH_SERVERS = 8
 # entries. Never applied to live tool schemas or results — argument names there
 # are server-defined and legitimately credential-like.
 _SECRET_KEY_PATTERN = re.compile(r"token|secret|password|credential|authorization|api[_-]?key|private[_-]?key", re.I)
+# Fallback matcher for legacy Streamable HTTP transports that do not accept an httpx2 client hook.
+_SESSION_EXPIRED_MESSAGE = re.compile(
+    r"\bsession(?:\s+id)?\s+(?:not\s+found|terminated|has\s+been\s+terminated|expired|has\s+expired|is\s+invalid|invalid|unknown)\b"
+    r"|\b(?:invalid|expired|unknown|terminated)(?:\s+or\s+(?:invalid|expired|unknown|terminated))*\s+session(?:\s+id)?\b",
+    re.I,
+)
 
 
 class McpStartupError(RuntimeError):
@@ -95,8 +106,8 @@ class McpDiscoveryError(RuntimeError):
 class McpCredentialsUnavailable(RuntimeError):
     """Raised when a configured connection has no usable credentials.
 
-    The user must connect the service first (`/plugins` or
-    `/mcp login <service>`)."""
+    The user must connect the service first (`/plugins` or `/mcp`, then select
+    the service)."""
 
 
 class _StderrTail(io.TextIOBase):
@@ -167,6 +178,8 @@ class _Generation:
         self.session: Any = None
         self.tools: dict[str, dict[str, Any]] = {}
         self.closed = False
+        self.session_expired = False
+        self._tracks_http_responses = False
         self._call_lock = asyncio.Lock()
         self._stderr: _StderrTail | None = None
         self._stderr_secrets: tuple[str, ...] = ()
@@ -287,6 +300,16 @@ class _Generation:
             # This SDK shape requires its companion httpx2 client (the transport calls client.sse()).
             import httpx2
 
+            async def _on_http_response(response: Any) -> None:
+                # Per Streamable HTTP spec, HTTP 404 to a request carrying Mcp-Session-Id means the session expired.
+                if (
+                    response.status_code == 404
+                    and response.request.method == "POST"
+                    and response.request.headers.get("mcp-session-id")
+                ):
+                    self.session_expired = True
+
+            self._tracks_http_responses = True
             # SDK-factory timeouts (30s ops / 300s SSE reads); reads must also outlast the session-enforced call timeout.
             # No redirects: a redirecting endpoint must not receive configured secret headers.
             client = await self.stack.enter_async_context(
@@ -294,6 +317,7 @@ class _Generation:
                     headers=headers,
                     timeout=httpx2.Timeout(30.0, read=max(300.0, self.call_timeout + 30.0)),
                     follow_redirects=False,
+                    event_hooks={"response": [_on_http_response]},
                 )
             )
             streams = await self.stack.enter_async_context(transport(url, http_client=client))
@@ -383,6 +407,13 @@ class _Generation:
             return False
         return not (isinstance(disabled, list) and tool in disabled)
 
+    def is_session_expired_error(self, exc: BaseException) -> bool:
+        if self.config.get("type") != "http" or not _is_mcp_error(exc):
+            return False
+        if self._tracks_http_responses:
+            return self.session_expired
+        return self.session_expired or _is_session_expired_mcp_error(exc)
+
     async def call(self, tool: str, arguments: dict[str, Any]) -> Any:
         if not self.allows(tool):
             raise PermissionError(f"MCP tool '{tool}' is disabled for server '{self.server}'")
@@ -455,17 +486,20 @@ class _Registry:
         async with lock:
             return await self._get_locked(server)
 
+    async def _discard_locked(self, server: str, generation: _Generation) -> None:
+        await generation.close()
+        if self._generations.get(server) is generation:
+            self._generations.pop(server, None)
+
     async def _get_locked(self, server: str) -> _Generation:
         self._accepting_work()
         current = self._generations.get(server)
         config = await _config(server)
         self._accepting_work()
-        if current and current.config == config and not current.closed:
+        if current and current.config == config and not current.closed and not current.session_expired:
             return current
         if current:
-            await current.close()
-            if self._generations.get(server) is current:
-                self._generations.pop(server, None)
+            await self._discard_locked(server, current)
         self._accepting_work()
         generation = _Generation(server, config)
         self._generations[server] = generation
@@ -511,7 +545,21 @@ class _Registry:
             lock = self._locks.setdefault(server, asyncio.Lock())
             async with lock:
                 generation = await self._get_locked(server)
-                return await generation.call(tool, arguments)
+                try:
+                    return await generation.call(tool, arguments)
+                except Exception as exc:
+                    if not generation.is_session_expired_error(exc):
+                        raise
+                    generation.session_expired = True
+                    await self._discard_locked(server, generation)
+                    generation = await self._get_locked(server)
+                    try:
+                        return await generation.call(tool, arguments)
+                    except Exception as retry_exc:
+                        if generation.is_session_expired_error(retry_exc):
+                            generation.session_expired = True
+                            await self._discard_locked(server, generation)
+                        raise
 
         return await self._tracked(operation)
 
@@ -907,7 +955,7 @@ def _bound_auth(provider: str, config: dict[str, Any]) -> dict[str, Any] | None:
 def _credentials_unavailable(server: str) -> McpCredentialsUnavailable:
     return McpCredentialsUnavailable(
         f"MCP credentials for '{server}' are not available. Ask the user to connect it "
-        f"(/plugins or /mcp login {server}); do not ask them to set environment variables."
+        f"(/plugins or /mcp, then select {server}); do not ask them to set environment variables."
     )
 
 
@@ -925,12 +973,26 @@ async def _auth_identity(server: str, config: dict[str, Any]) -> str:
         provider = f"mcp:{server}"
         cred = _bound_auth(provider, config)
         expires = (cred or {}).get("expires")
-        if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + 30_000:
+        if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + _EXPIRY_SKEW_SECONDS * 1000:
+            refresh_error: Exception | None = None
             try:
                 await host_request("mcp.refresh", {"server": server})
             except Exception as exc:
-                raise RuntimeError(f"Could not refresh MCP credentials for '{server}'") from exc
+                refresh_error = exc
             cred = _bound_auth(provider, config)
+            if refresh_error is not None:
+                reloaded_expires = (cred or {}).get("expires")
+                reloaded_access = _resolve_config_value(
+                    str((cred or {}).get("access") or (cred or {}).get("key") or "")
+                )
+                if not (
+                    reloaded_access
+                    and isinstance(reloaded_expires, (int, float))
+                    and time.time() * 1000 < reloaded_expires
+                ):
+                    raise RuntimeError(
+                        f"Could not refresh MCP credentials for '{server}'"
+                    ) from refresh_error
         token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
     if not token:
         if config.get("oauth") is True or env_name:
@@ -996,6 +1058,28 @@ def _stdio_env(config: dict[str, Any]) -> dict[str, str]:
             raise ValueError(f"MCP stdio environment reference for '{key}' is unavailable")
         env[key] = os.environ[source]
     return env
+
+
+def _is_mcp_error(exc: BaseException) -> bool:
+    from mcp.shared import exceptions as mcp_exceptions
+
+    error_types = tuple(
+        cls
+        for name in ("MCPError", "McpError")
+        if isinstance((cls := getattr(mcp_exceptions, name, None)), type)
+    )
+    return bool(error_types) and isinstance(exc, error_types)
+
+
+def _is_session_expired_mcp_error(exc: BaseException) -> bool:
+    error = getattr(exc, "error", None)
+    code = getattr(error, "code", getattr(exc, "code", None))
+    if code in (-32700, -32601, -32602):
+        return False
+    message = getattr(error, "message", getattr(exc, "message", None))
+    if not isinstance(message, str):
+        message = str(exc)
+    return bool(_SESSION_EXPIRED_MESSAGE.search(message))
 
 
 def _is_exception_group(exc: BaseException) -> bool:
@@ -1068,87 +1152,3 @@ def _seconds(value: Any, default: float) -> float:
 
 def _strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
-
-
-def _agent_dir() -> Path:
-    """Resolve the Prime Agent config dir the same way the rest of the runtime does."""
-    raw = (
-        os.environ.get("PRIME_AGENT_CODING_AGENT_DIR")
-        or os.environ.get("PI_CODING_AGENT_DIR")
-        or str(Path.home() / ".prime" / "agent")
-    )
-    # resolve() so a relative env override reads auth.json from the right place,
-    # not relative to the kernel's cwd.
-    return Path(raw).expanduser().resolve()
-
-
-def _read_auth(provider: str) -> dict[str, Any] | None:
-    """Read one credential entry from auth.json. Returns None if absent/unreadable."""
-    try:
-        data = json.loads((_agent_dir() / "auth.json").read_text())
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    cred = data.get(provider)
-    return cred if isinstance(cred, dict) else None
-
-
-def _resolve_config_value(value: str) -> str:
-    """Resolve a stored api_key value the way the host does.
-
-    A value may be a literal, an env-var name, or a `!command` indirection. The
-    command form can't run safely in the kernel (the host injects those resolved),
-    so skip it; otherwise treat the value as an env-var name if set, else literal.
-    """
-    value = value.strip()
-    if not value or value.startswith("!"):
-        return ""
-    return (os.environ.get(value) or value).strip()
-
-
-def _resolve_streamable_http():
-    """Return an SDK streamable-HTTP transport callable.
-
-    SDK versions vary: some expose ``streamablehttp_client(url, headers=...)``,
-    others ``streamable_http_client(url, *, http_client=...)``, and some expose
-    both with *different* signatures.
-    """
-    from mcp.client import streamable_http as mod
-
-    for name in ("streamablehttp_client", "streamable_http_client"):
-        fn = getattr(mod, name, None)
-        if fn is not None:
-            return fn
-    raise ImportError(
-        "the installed `mcp` SDK exposes no streamable-HTTP client; upgrade `mcp`"
-    )
-
-
-def _parse_result(result: Any) -> Any:
-    """Normalize a CallToolResult into plain Python (structured output preferred).
-
-    Raises McpToolError when the server flags the result as an error, so a failed
-    tool call doesn't look like a successful one to the caller.
-    """
-    texts: list[str] = []
-    for block in getattr(result, "content", None) or []:
-        text = getattr(block, "text", None)
-        if text is not None:
-            texts.append(text)
-    is_error = getattr(result, "is_error", getattr(result, "isError", False))
-    if is_error:
-        raise McpToolError("\n".join(texts) or "MCP tool returned an error")
-
-    structured = getattr(result, "structured_content", getattr(result, "structuredContent", None))
-    if structured is not None:  # falsy-but-valid payloads ({} / []) are real results
-        return structured
-    if texts:
-        return "\n".join(texts)
-
-    # Non-text content (images, embedded resources): return them as plain dicts
-    # rather than the opaque SDK object so callers get usable data.
-    blocks = getattr(result, "content", None) or []
-    if blocks:
-        return [b.model_dump(mode="json") if hasattr(b, "model_dump") else b for b in blocks]
-    return result

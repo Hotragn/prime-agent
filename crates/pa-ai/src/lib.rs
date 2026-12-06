@@ -18,9 +18,6 @@ mod event_stream;
 mod providers;
 mod stream;
 
-#[cfg(test)]
-mod prime_inference_differential_test;
-
 pub use event_stream::{AssistantMessageEventExt, AssistantMessageEventStream};
 pub use providers::faux;
 
@@ -32,18 +29,22 @@ pub mod codex_debug {
         reset_debug_stats as reset_websocket_debug_stats, WebSocketDebugStats,
     };
 }
-pub use providers::simple_options::{default_request_max_tokens, effective_request_max_tokens};
+pub use providers::simple_options::{
+    clamp_to_model_max_tokens, default_request_max_tokens, effective_request_max_tokens,
+};
 pub use registry::{Provider, ProviderRegistry};
 pub use stream::{complete, complete_simple, stream, stream_simple};
 
 // Cross-crate surface consumed by the agent layer (pa-ai owned).
 pub mod utils {
     //! Overflow detection, stream-failure classification, JSON repair
-    //! parsing, structured diagnostics, and the caller-facing TLS client
-    //! builder. SSE decoding, request plumbing, hashing, and logging are
-    //! crate-internal.
+    //! parsing, structured diagnostics, the structured logger, the
+    //! caller-facing TLS client builder, and the shared HTTP client. SSE
+    //! decoding, request plumbing, and hashing are crate-internal.
     pub use crate::utils_inner::diagnostics;
+    pub use crate::utils_inner::http::client as shared_http_client;
     pub use crate::utils_inner::json_parse;
+    pub use crate::utils_inner::log;
     pub use crate::utils_inner::overflow;
     pub use crate::utils_inner::stream_failure;
     pub use crate::utils_inner::tls;

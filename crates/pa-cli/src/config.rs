@@ -16,6 +16,10 @@ pub const ENV_SESSION_DIR: &str = "PRIME_AGENT_SESSION_DIR";
 /// on the default socket would treat the schema-id mismatch as staleness).
 pub const ENV_DAEMON_SOCKET: &str = "PRIME_AGENT_DAEMON_SOCKET";
 
+/// `PRIME_AGENT_A2A_TOKEN`: the `--mode a2a` bearer token (minted per run
+/// when unset).
+pub const ENV_A2A_TOKEN: &str = "PRIME_AGENT_A2A_TOKEN";
+
 /// The daemon socket path: an explicit `--daemon-socket` flag wins, then
 /// [`ENV_DAEMON_SOCKET`], then the per-user default.
 pub fn resolve_daemon_socket_path(daemon_socket: Option<&str>) -> PathBuf {
@@ -105,8 +109,23 @@ pub fn get_agent_dir() -> PathBuf {
     match std::env::var(ENV_AGENT_DIR) {
         Ok(dir) if !dir.is_empty() => expand_tilde_path(&dir),
         _ => pa_types::platform::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+            .expect("HOME or PRIME_AGENT_CODING_AGENT_DIR is required for agent settings")
             .join(CONFIG_DIR_NAME),
+    }
+}
+
+/// The CLI checks this before any command can read agent settings. Keep the
+/// error at the command boundary so a missing home is reported without a
+/// panic or a fallback into the repository.
+pub fn require_agent_dir() -> Result<(), String> {
+    if std::env::var(ENV_AGENT_DIR).is_ok_and(|dir| !dir.is_empty())
+        || pa_types::platform::home_dir().is_some()
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "HOME or {ENV_AGENT_DIR} is required for agent settings"
+        ))
     }
 }
 

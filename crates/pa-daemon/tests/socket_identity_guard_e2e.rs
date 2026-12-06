@@ -33,6 +33,9 @@
 //! and the oracle is never vacuous on inode reuse.
 #![cfg(unix)]
 
+#[path = "support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -193,11 +196,7 @@ fn spawn_worker(
 }
 
 fn wait_worker_socket(socket: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "worker socket never appeared");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    daemon_socket::wait_until_listening(socket, Duration::from_secs(15));
 }
 
 /// A raw private-frame client for the worker socket (the same wire the
@@ -322,6 +321,9 @@ fn orphan_exit_never_unlinks_a_replacement_bound_on_the_worker_path() {
 /// must remove it so a respawn does not wait out the stale-socket path.
 /// The still-ours directions of the other two call sites are pinned by the
 /// in-tree controls named in the module doc.
+// `unix_listener_definitely_closed` never claims closure off Linux (a full
+// backlog also refuses there), so the exit deliberately keeps the file.
+#[cfg(target_os = "linux")]
 #[test]
 fn routed_shutdown_removes_the_workers_own_socket_file() {
     let dir = tempfile::TempDir::new().expect("temp dir");

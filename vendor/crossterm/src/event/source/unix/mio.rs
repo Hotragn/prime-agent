@@ -6,7 +6,10 @@ use signal_hook_mio::v1_0::Signals;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{
-    source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent,
+    source::EventSource,
+    sys::unix::parse::{parse_event, KittyPrintableDedup},
+    timeout::PollTimeout,
+    Event, InternalEvent,
 };
 use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
 
@@ -89,6 +92,9 @@ impl EventSource for UnixInternalEventSource {
                 return Ok(None);
             }
 
+            // mio registers edge-triggered: every token of this poll is handled before returning.
+            #[cfg(feature = "event-stream")]
+            let mut woken = false;
             for token in self.events.iter().map(|x| x.token()) {
                 match token {
                     TTY_TOKEN => {
@@ -114,8 +120,8 @@ impl EventSource for UnixInternalEventSource {
                                 }
                             };
 
-                            if let Some(event) = self.parser.next() {
-                                return Ok(Some(event));
+                            if !self.parser.internal_events.is_empty() {
+                                break;
                             }
                         }
                     }
@@ -129,20 +135,28 @@ impl EventSource for UnixInternalEventSource {
                             // it's a really long time from the mio, async-std/tokio executor, ...
                             // point of view.
                             let new_size = crate::terminal::size()?;
-                            return Ok(Some(InternalEvent::Event(Event::Resize(
-                                new_size.0, new_size.1,
-                            ))));
+                            self.parser
+                                .internal_events
+                                .push_back(InternalEvent::Event(Event::Resize(
+                                    new_size.0, new_size.1,
+                                )));
                         }
                     }
                     #[cfg(feature = "event-stream")]
-                    WAKE_TOKEN => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "Poll operation was woken up by `Waker::wake`",
-                        ));
-                    }
+                    WAKE_TOKEN => woken = true,
                     _ => unreachable!("Synchronize Evented handle registration & token handling"),
                 }
+            }
+
+            #[cfg(feature = "event-stream")]
+            if woken {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "Poll operation was woken up by `Waker::wake`",
+                ));
+            }
+            if let Some(event) = self.parser.next() {
+                return Ok(Some(event));
             }
 
             // Processing above can take some time, check if timeout expired
@@ -168,6 +182,7 @@ impl EventSource for UnixInternalEventSource {
 struct Parser {
     buffer: Vec<u8>,
     internal_events: VecDeque<InternalEvent>,
+    kitty_dedup: KittyPrintableDedup,
 }
 
 impl Default for Parser {
@@ -190,6 +205,7 @@ impl Default for Parser {
             // method implementation, all events are consumed before the next TTY_BUFFER
             // is processed -> events pushed.
             internal_events: VecDeque::with_capacity(128),
+            kitty_dedup: KittyPrintableDedup::default(),
         }
     }
 }
@@ -203,7 +219,9 @@ impl Parser {
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
-                    self.internal_events.push_back(ie);
+                    if self.kitty_dedup.push_sequence(&self.buffer) {
+                        self.internal_events.push_back(ie);
+                    }
                     self.buffer.clear();
                 }
                 Ok(None) => {
@@ -213,6 +231,7 @@ impl Parser {
                 Err(_) => {
                     // Event can't be parsed (not enough parameters, parameter is not a number, ...).
                     // Clear the buffer and continue with another sequence.
+                    self.kitty_dedup.reset();
                     self.buffer.clear();
                 }
             }
@@ -225,5 +244,81 @@ impl Iterator for Parser {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.internal_events.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use super::{Parser, UnixInternalEventSource};
+    use crate::event::{source::EventSource, Event, InternalEvent, KeyCode};
+    use crate::terminal::sys::file_descriptor::FileDesc;
+
+    /// The resize reads the terminal size: run on a tty, or with `TERM` set for the tput fallback.
+    #[test]
+    fn a_keystroke_in_the_same_poll_as_a_resize_arrives() {
+        let (input, mut keyboard) = UnixStream::pair().unwrap();
+        let mut source =
+            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(input.into())).unwrap();
+        signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap();
+        keyboard.write_all(b"ab").unwrap();
+
+        let mut events = Vec::new();
+        while let Some(event) = source.try_read(Some(Duration::from_millis(200))).unwrap() {
+            if let InternalEvent::Event(event) = event {
+                events.push(event);
+            }
+        }
+        assert!(matches!(events.first(), Some(Event::Resize(..))), "{events:?}");
+        let keys: Vec<KeyCode> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Key(key) => Some(key.code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, [KeyCode::Char('a'), KeyCode::Char('b')], "{events:?}");
+    }
+
+    #[test]
+    fn parser_dedups_kitty_twins_without_dropping_raw_doubled_chars() {
+        fn parse_key_codes(bytes: &[u8]) -> Vec<KeyCode> {
+            let mut parser = Parser::default();
+            parser.advance(bytes, false);
+            parser
+                .filter_map(|event| match event {
+                    InternalEvent::Event(Event::Key(key)) => Some(key.code),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        // Raw doubled characters in one chunk stay intact.
+        for sample in ["--version", "~/a//b", "will", "coffee"] {
+            let expected: Vec<KeyCode> = sample.chars().map(KeyCode::Char).collect();
+            assert_eq!(parse_key_codes(sample.as_bytes()), expected, "{sample:?}");
+        }
+
+        // Duplicate-reporting kitty terminal: CSI <cp>u + raw twin collapses to one event.
+        assert_eq!(parse_key_codes(b"\x1B[97ua"), vec![KeyCode::Char('a')]);
+        assert_eq!(parse_key_codes(b"\x1B[64u@"), vec![KeyCode::Char('@')]);
+        assert_eq!(parse_key_codes(b"\x1B[127u\x7F"), vec![KeyCode::Backspace]);
+        // Only the single twin drops; a second raw char survives.
+        assert_eq!(
+            parse_key_codes(b"\x1B[97uaa"),
+            vec![KeyCode::Char('a'), KeyCode::Char('a')]
+        );
+        // Two CSI-u presses both survive, and modified CSI-u never arms dedup.
+        assert_eq!(
+            parse_key_codes(b"\x1B[97u\x1B[97u"),
+            vec![KeyCode::Char('a'), KeyCode::Char('a')]
+        );
+        assert_eq!(
+            parse_key_codes(b"\x1B[97;5ua"),
+            vec![KeyCode::Char('a'), KeyCode::Char('a')]
+        );
     }
 }

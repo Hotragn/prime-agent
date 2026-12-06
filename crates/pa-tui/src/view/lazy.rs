@@ -7,7 +7,6 @@ use crate::chat::Detail;
 /// immediately; only a resumed session's pad-scale row sets cross this.
 const HUGE_PACKED_ROWS: usize = 8192;
 
-use crate::chrome::render_splash;
 use crate::Line;
 
 #[cfg(test)]
@@ -168,13 +167,9 @@ impl AgentView {
     pub(super) fn prepend_cursor_spacing(&self, prepended: usize) -> Option<bool> {
         let (section, _) = self.sparse_window?.cursor?;
         let index = section.checked_sub(1)? + prepended;
-        matches!(
-            self.chat.get(index)?,
-            crate::chat::ChatEntry::Tool(_)
-                | crate::chat::ChatEntry::AgentMessage(_)
-                | crate::chat::ChatEntry::ShellCompletion(_)
-        )
-        .then(|| self.conversation_leading(index, self.entry_detail(index).tool_output_expanded()))
+        self.chat.get(index)?.is_envelope_row().then(|| {
+            self.conversation_leading(index, self.entry_detail(index).tool_output_expanded())
+        })
     }
 
     pub(super) fn note_prepended_entries(
@@ -186,27 +181,21 @@ impl AgentView {
         if self.layout_width == 0 {
             return;
         }
-        if let Some((index, rows)) = self.sparse_mutation {
-            self.sparse_mutation = Some((index + count, rows));
-        }
         let cursor_spacing_after = self.prepend_cursor_spacing(count);
         let Some(mut window) = self.sparse_window.take() else {
             return;
         };
-        let seam_after = if self.chat.len() > count {
-            self.count_entry_rows(count, self.layout_width)
-        } else {
-            0
-        };
-        window.cursor = match window.cursor.take() {
-            Some((0, _)) if self.chat.len() > count => {
-                Some((count + 1, seam_after.saturating_sub(seam_before)))
+        // The old first entry's rows: the seam entry's count keeps the
+        // window's cursor on its absolute row.
+        let seam = (self.chat.len() > count).then_some(count);
+        let seam_after = seam.map_or(0, |index| self.count_entry_rows(index, self.layout_width));
+        window.cursor = match (window.cursor.take(), seam) {
+            (Some((0, _)), Some(seam)) => Some((seam + 1, seam_after.saturating_sub(seam_before))),
+            (Some((0, row)), None) => Some((0, row)),
+            (Some((1, row)), Some(seam)) => {
+                Some((seam + 1, (row + seam_after).saturating_sub(seam_before)))
             }
-            Some((0, row)) => Some((0, row)),
-            Some((1, row)) if self.chat.len() > count => {
-                Some((count + 1, (row + seam_after).saturating_sub(seam_before)))
-            }
-            Some((section, row)) => {
+            (Some((section, row)), _) => {
                 let row = match cursor_spacing_before.zip(cursor_spacing_after) {
                     Some((before, after)) => {
                         (row + usize::from(after)).saturating_sub(usize::from(before))
@@ -215,9 +204,50 @@ impl AgentView {
                 };
                 Some((section + count, row))
             }
-            None => None,
+            (None, _) => None,
         };
         self.sparse_window = Some(window);
+    }
+
+    /// The chat entry and its row at the top of a paused viewport; `None` while following or
+    /// when the top is the splash or the tail section.
+    pub(crate) fn reader_position(&self) -> Option<(usize, usize)> {
+        if self.following {
+            return None;
+        }
+        let (section, row) = self.sparse_window?.cursor?;
+        (1..=self.chat.len())
+            .contains(&section)
+            .then(|| (section - 1, row))
+    }
+
+    /// Whether the last frame's top sat at or above the first entry's first row: scrolling up
+    /// reveals no resident entry.
+    pub(crate) fn viewport_at_top(&self) -> bool {
+        self.sparse_window
+            .is_some_and(|window| matches!(window.cursor, Some((0, _) | (1, 0))))
+    }
+
+    /// Pause the viewport with row `row` of entry `index` at its top.
+    pub(crate) fn scroll_to_entry(&mut self, index: usize, row: usize) {
+        if self.layout_width == 0 {
+            return;
+        }
+        let sparse = self.sparse_enabled;
+        let offset = self.layout_pass(self.layout_width).entry_start(index) + row;
+        self.sparse_enabled = sparse;
+        self.sparse_window = None;
+        self.scroll_top = offset;
+        self.following = false;
+    }
+
+    /// `count` leading entries above the window dropped: the cursor's entry moved up.
+    pub(super) fn note_dropped_entries(&mut self, count: usize) {
+        if let Some(window) = &mut self.sparse_window {
+            window.cursor = window.cursor.and_then(|(section, row)| {
+                Some((section.checked_sub(count).filter(|s| *s > 0)?, row))
+            });
+        }
     }
 
     /// The delta of a just-appended entry, countable because the push
@@ -271,13 +301,9 @@ impl AgentView {
                 let splash = splash.get_or_insert_with(|| {
                     #[cfg(test)]
                     SPLASH_RENDERS.with(|count| count.set(count.get() + 1));
-                    // The suppressed splash is an empty section: the sparse walker skips
-                    // zero-row sections like an empty tail.
-                    if view.splash_suppressed {
-                        std::sync::Arc::new(Vec::new())
-                    } else {
-                        std::sync::Arc::new(render_splash(&view.chrome, &view.theme, window.width))
-                    }
+                    // An empty top section: the sparse walker skips zero-row sections like an
+                    // empty tail.
+                    std::sync::Arc::new(view.top_section_rows(window.width))
                 });
                 EntryRows::Fresh(splash.clone())
             } else if section == last {
@@ -455,13 +481,9 @@ impl AgentView {
                 let splash = splash.get_or_insert_with(|| {
                     #[cfg(test)]
                     SPLASH_RENDERS.with(|count| count.set(count.get() + 1));
-                    // The suppressed splash is an empty section: the sparse walker skips
-                    // zero-row sections like an empty tail.
-                    if view.splash_suppressed {
-                        std::sync::Arc::new(Vec::new())
-                    } else {
-                        std::sync::Arc::new(render_splash(&view.chrome, &view.theme, width))
-                    }
+                    // An empty top section: the sparse walker skips zero-row sections like an
+                    // empty tail.
+                    std::sync::Arc::new(view.top_section_rows(width))
                 });
                 return EntryRows::Fresh(splash.clone());
             }
@@ -525,8 +547,14 @@ impl AgentView {
             // The entry's visible span feeds the click surface's window
             // map — bounded by the rows on screen.
             if before < rows.len() && section >= 1 && section < last {
-                self.click
-                    .record_window_section(section - 1, before, rows.len());
+                let edit_diff_rows = self.entry_edit_diff_rows(section - 1);
+                self.click.record_window_section(
+                    section - 1,
+                    from,
+                    before,
+                    rows.len(),
+                    edit_diff_rows,
+                );
             }
             section += 1;
             row = 0;
@@ -603,8 +631,8 @@ impl AgentView {
         };
         let entry = &self.chat[index];
         // TS `precededByToolActivity` = the compact set.
-        let preceded_by_tool = index > 0 && Self::is_compact_neighbor(&self.chat[index - 1]);
-        let spacing = self.entry_spacing(index, entry, index == 0, preceded_by_tool);
+        let preceded_by_tool = self.preceded_by_tool_activity(index);
+        let spacing = self.entry_spacing(index, entry, self.paints_first(index), preceded_by_tool);
         if Self::entry_cacheable(entry) {
             if let Some(layout) = &self.entry_layout[index][detail] {
                 if layout.spacing == spacing {
@@ -616,7 +644,7 @@ impl AgentView {
             index,
             entry,
             width,
-            index == 0,
+            self.paints_first(index),
             preceded_by_tool,
         ));
         if Self::entry_cacheable(entry) {

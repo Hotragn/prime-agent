@@ -32,6 +32,14 @@ pub struct FactoryState {
     pub lifecycle: String,
     pub max_entries: u64,
     pub subagent: Option<String>,
+    /// A python state's `<import>.<callable>`; such a state has no subagent.
+    pub python: Option<String>,
+    /// The agent's model selector, when the graph names one.
+    pub model: Option<String>,
+    /// A mermaid node's shape label: the box's second line, empty when
+    /// the node carries none. Machine states never carry one, and their
+    /// box keeps its own model/python detail.
+    pub label: Option<String>,
 }
 
 impl FactoryState {
@@ -51,6 +59,17 @@ impl FactoryState {
                 .and_then(Value::as_str)
                 .map(scrubbed)
                 .filter(|text| !text.is_empty()),
+            python: value
+                .get("python")
+                .and_then(Value::as_str)
+                .map(scrubbed)
+                .filter(|text| !text.is_empty()),
+            model: value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(scrubbed)
+                .filter(|text| !text.is_empty()),
+            label: None,
         })
     }
 }
@@ -151,6 +170,20 @@ impl FactoryEdge {
     }
 }
 
+/// One instance row of a node: its status and the child it spawned
+/// (`child`, the `rlm_child_id`; a retry overwrites it in place, so the
+/// row always names its latest attempt). The child id is an identity,
+/// never painted, so it stays raw like the run id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactoryInstance {
+    pub status: String,
+    pub child: Option<String>,
+    /// The entry the instance belongs to and its index in it (a foreach
+    /// fans one entry out to many instances).
+    pub entry: u64,
+    pub index: u64,
+}
+
 /// One live node's runtime state (the `status()` node shape, compact
 /// lane). `running`/`queued` are the kernel's per-stage agent counts —
 /// how many agents run at the stage and how many queue behind them —
@@ -163,7 +196,7 @@ pub struct FactoryNodeState {
     pub entries_used: u64,
     pub max_entries: u64,
     pub entries: Vec<String>,
-    pub instances: Vec<String>,
+    pub instances: Vec<FactoryInstance>,
     pub error: Option<String>,
     pub running: Option<u64>,
     pub queued: Option<u64>,
@@ -196,8 +229,24 @@ impl FactoryNodeState {
                 .map(|instances| {
                     instances
                         .iter()
-                        .filter_map(|instance| instance.get("status").and_then(Value::as_str))
-                        .map(scrubbed)
+                        .filter_map(|instance| {
+                            Some(FactoryInstance {
+                                status: scrubbed(instance.get("status")?.as_str()?),
+                                child: instance
+                                    .get("child")
+                                    .and_then(Value::as_str)
+                                    .filter(|child| !child.is_empty())
+                                    .map(str::to_string),
+                                entry: instance
+                                    .get("entry")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or_default(),
+                                index: instance
+                                    .get("index")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or_default(),
+                            })
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -215,8 +264,24 @@ impl FactoryNodeState {
             self.status,
             self.entries_used,
             self.max_entries,
-            self.instances.join(",")
+            self.instances
+                .iter()
+                .map(|instance| instance.status.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
         )
+    }
+
+    /// The state's latest spawned child: the last instance row (report
+    /// order — entry order, then instance order) that carries a child.
+    /// The one predicate behind a state row's selectability, its muted
+    /// paint, and its open/stop target.
+    #[must_use]
+    pub fn latest_child(&self) -> Option<(&str, &FactoryInstance)> {
+        self.instances
+            .iter()
+            .rev()
+            .find_map(|instance| Some((instance.child.as_deref()?, instance)))
     }
 
     /// Whether the node is in flight: an entry pending (awaiting its
@@ -259,7 +324,10 @@ impl FactoryNodeState {
     }
 
     fn instance_count(&self, status: &str) -> u64 {
-        self.instances.iter().filter(|row| *row == status).count() as u64
+        self.instances
+            .iter()
+            .filter(|row| row.status == status)
+            .count() as u64
     }
 
     /// The stage's occupancy label — `3 run · 2 queued` — when agents
@@ -361,39 +429,6 @@ pub fn run_state_color(state: Option<&str>) -> ThemeColor {
         _ => ThemeColor::Muted,
     }
 }
-
-/// The connector marker for one transition row: the last edge under a
-/// source uses the elbow (`└`), joins use the crossbar (`╪`), and a back
-/// edge (re-entry, a target earlier in the machine's declared order)
-/// carries the return marker (`↩`).
-#[must_use]
-pub fn edge_marker(
-    transition: &FactoryTransition,
-    order: &[&str],
-    position: impl Fn(&str) -> Option<usize>,
-) -> (&'static str, ThemeColor) {
-    let back_edge = position(&transition.to)
-        .zip(transition.from.first().map(String::as_str))
-        .is_some_and(|(target, source)| {
-            position(source).is_some_and(|source_position| target < source_position)
-        });
-    let color = if back_edge {
-        ThemeColor::Muted
-    } else {
-        ThemeColor::BorderMuted
-    };
-    let marker = if transition.from.len() > 1 {
-        "├╪"
-    } else if back_edge {
-        "├↩"
-    } else if order.last().is_some_and(|last| *last == transition.from[0]) {
-        "└"
-    } else {
-        "├"
-    };
-    (marker, color)
-}
-
 /// The compact guard rendering: `verdict.approved eq false`.
 #[must_use]
 pub fn format_guard(when: &Value) -> Option<String> {

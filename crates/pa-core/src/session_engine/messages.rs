@@ -9,13 +9,17 @@ use pa_types::ai::{
 use pa_types::session::AgentMessage;
 use std::fmt::Write as _;
 
-pub const COMPACTION_SUMMARY_PREFIX: &str = "[compaction-summary]\n\nThe conversation history before this point was compacted into the following summary.\nThe retained messages below are authoritative; this summary may lag behind them.\n\n<summary>\n";
+pub const COMPACTION_SUMMARY_PREFIX: &str = "[compaction-summary]\n\nThe conversation history before this point was compacted into the following summary.\nThe retained messages below are authoritative; this summary may lag behind them.\nBackground work may have progressed during compaction; treat resource statuses as last-observed and refresh them before relying on them.\n\n<summary>\n";
 pub const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
 pub const BRANCH_SUMMARY_PREFIX: &str = "[branch-summary]\n\nThe following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
 pub const BRANCH_SUMMARY_SUFFIX: &str = "\n</summary>";
 pub const HARNESS_DIGEST_PREFIX: &str = "[harness-digest]\n\nThe persistent memories produced across this session so far:\n\n<harness_state>\n";
 pub const HARNESS_DIGEST_SUFFIX: &str = "\n</harness_state>";
 
+pub use pa_types::inbox_notice::{
+    ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
+    FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE, HEARTBEAT_PROMPT_CUSTOM_TYPE,
+};
 pub use pa_types::slash_commands::{
     SESSION_SLASH_COMMAND_CUSTOM_TYPE, SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
 };
@@ -26,10 +30,10 @@ pub const REFINEMENT_NOTICE_CUSTOM_TYPE: &str = "refinement_notice";
 /// DIVERGENCE, operator ruling 2026-09-23): a user-facing disclosure, never
 /// model context — `convert_to_llm` drops it.
 pub const PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE: &str = "provider_retry_outcome";
-pub const HEARTBEAT_PROMPT_CUSTOM_TYPE: &str = "heartbeat_prompt";
-/// The durable row a detached kernel bash completion admits as the
-/// woken turn's injected prompt.
-pub const ASYNC_BASH_COMPLETION_CUSTOM_TYPE: &str = "async_bash_completion";
+/// TS `MCP_CONNECTION_OUTCOME_CUSTOM_TYPE`: the durable row an MCP
+/// connect/disconnect leaves in the transcript (produced by the TS-era
+/// daemon; the row is bookkeeping, never model context).
+pub const MCP_CONNECTION_OUTCOME_CUSTOM_TYPE: &str = "mcp_connection_outcome";
 /// TS `SESSION_RENAMED_CUSTOM_TYPE` (#2529): the displayed notice a
 /// rename that changed an existing name leaves in the renamed session's
 /// transcript.
@@ -38,9 +42,13 @@ pub const SESSION_RENAMED_CUSTOM_TYPE: &str = "session_renamed";
 /// notice's queued row carries (the TUI renders it with its own label,
 /// no lane prefix).
 pub const ASYNC_BASH_COMPLETION_PREVIEW_LABEL: &str = "Background command finished";
+/// The queue-strip label the factory progress notice's queued row carries.
+pub const FACTORY_PROGRESS_PREVIEW_LABEL: &str = "Factory progress";
 /// The queue-strip preview label for a parked heartbeat fire; the queued row reads
 /// `Heartbeat prompt: <content>` instead of the lane-labeled preview.
 pub const HEARTBEAT_PROMPT_PREVIEW_LABEL: &str = "Heartbeat prompt";
+/// The queue-strip label the completion notice's queued row carries.
+pub const BACKGROUND_CELL_PREVIEW_LABEL: &str = "Background cell finished";
 
 /// Why an unsuccessful compaction ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,18 +219,152 @@ pub fn create_async_bash_completion_message(
     exit_code: i64,
     timestamp: u64,
 ) -> pa_types::session::CustomMessage {
+    create_async_bash_completion_message_with_provenance(pid, command, exit_code, false, timestamp)
+}
+
+/// Detached kernel bash completion notice with optional explicit-stop
+/// provenance: the `[bash-done pid:N exit:M]` (or
+/// `[bash-done pid:N exit:M stopped:true]`) header plus the JSON-encoded
+/// command. A later kernel read that reaches the model first withdraws it
+/// through its details (`bash.consumed`).
+#[must_use]
+pub fn create_async_bash_completion_message_with_provenance(
+    pid: u32,
+    command: &str,
+    exit_code: i64,
+    stopped: bool,
+    timestamp: u64,
+) -> pa_types::session::CustomMessage {
+    let stopped = stopped && exit_code != 0;
     // TS `JSON.stringify(details.command)`: the quoted, escaped command.
     let encoded_command = serde_json::to_string(command).unwrap_or_default();
-    let content = format!("[bash-done pid:{pid} exit:{exit_code}]\n\nCommand: {encoded_command}");
+    let stopped_token = if stopped { " stopped:true" } else { "" };
+    let content = format!(
+        "[bash-done pid:{pid} exit:{exit_code}{stopped_token}]\n\nCommand: {encoded_command}"
+    );
+    let mut details = serde_json::Map::new();
+    details.insert("pid".to_string(), serde_json::json!(pid));
+    details.insert("command".to_string(), serde_json::json!(command));
+    details.insert("exitCode".to_string(), serde_json::json!(exit_code));
+    if stopped {
+        details.insert("stopped".to_string(), serde_json::json!(true));
+    }
     pa_types::session::CustomMessage {
         custom_type: ASYNC_BASH_COMPLETION_CUSTOM_TYPE.to_string(),
         content: UserContent::Text(content),
         display: true,
-        details: Some(serde_json::json!({
-            "pid": pid,
-            "command": command,
-            "exitCode": exit_code,
-        })),
+        details: Some(serde_json::Value::Object(details)),
+        timestamp,
+        rest: serde_json::Map::default(),
+    }
+}
+
+/// The auto-backgrounded cell's completion notice:
+/// `[cell-done id:<id> status:<status> duration:<d>]` plus a bounded tail of
+/// the cell's output (the one settled-output composition the foreground
+/// tool result shares, so a host stop's cause rides the model-visible
+/// text). Rich completions (image/video attachments) ride content blocks beside
+/// the text header — the inbox's text-only route declines block content,
+/// so those rows deliver through the full-row lane while text-only
+/// completions stay in the inbox. The details keep the row's identity
+/// only (the inbox class maps on the custom type).
+#[must_use]
+pub fn create_background_cell_completion_message(
+    cell_id: &str,
+    status: &str,
+    duration_ms: u64,
+    reason: &str,
+    output: &str,
+    attachments: &[crate::tools::tool_definition::ToolContentBlock],
+    timestamp: u64,
+) -> pa_types::session::CustomMessage {
+    use crate::tools::tool_definition::ToolContentBlock;
+
+    const OUTPUT_TAIL_CAP: usize = 2_000;
+    let header_id = sanitize_message_header_value(cell_id);
+    let seconds = duration_ms / 1000;
+    let tenths = (duration_ms % 1000) / 100;
+    let mut text =
+        format!("[cell-done id:{header_id} status:{status} duration:{seconds}.{tenths}s]");
+    let output = output.trim_end();
+    if !output.is_empty() {
+        let tail = if output.len() > OUTPUT_TAIL_CAP {
+            let cut = output.len() - OUTPUT_TAIL_CAP;
+            let cut = output
+                .char_indices()
+                .map(|(i, _)| i)
+                .find(|i| *i >= cut)
+                .unwrap_or(cut);
+            &output[cut..]
+        } else {
+            output
+        };
+        text.push_str("\n\n");
+        text.push_str(tail);
+    }
+    let content = if attachments.is_empty() {
+        UserContent::Text(text)
+    } else {
+        let mut blocks = vec![text_block(text)];
+        blocks.extend(attachments.iter().map(|attachment| match attachment {
+            ToolContentBlock::Text { text } => text_block(text.clone()),
+            ToolContentBlock::Image { data, mime_type } => {
+                UserContentBlock::Image(pa_types::ai::ImageContent {
+                    data: data.clone(),
+                    mime_type: mime_type.clone(),
+                    rest: serde_json::Map::default(),
+                })
+            }
+            ToolContentBlock::Video { data, mime_type } => {
+                UserContentBlock::Video(pa_types::ai::VideoContent {
+                    data: data.clone(),
+                    mime_type: mime_type.clone(),
+                    rest: serde_json::Map::default(),
+                })
+            }
+        }));
+        UserContent::Blocks(blocks)
+    };
+    let details = serde_json::json!({
+        "cellId": cell_id,
+        "status": status,
+        "durationMs": duration_ms,
+        "reason": reason,
+    });
+    pa_types::session::CustomMessage {
+        custom_type: ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE.to_string(),
+        content,
+        display: true,
+        details: Some(details),
+        timestamp,
+        rest: serde_json::Map::default(),
+    }
+}
+
+/// The factory run milestone notice: `[factory-progress run:<id>] <kind>: <detail>`,
+/// the kernel's `snake_case` kind rendered with hyphens (`budget_exceeded` reads
+/// `budget-exceeded`). The details keep the kernel's raw values.
+#[must_use]
+pub fn create_factory_progress_message(
+    run_id: &str,
+    kind: &str,
+    node: Option<&str>,
+    detail: &str,
+    timestamp: u64,
+) -> pa_types::session::CustomMessage {
+    let header_run = sanitize_message_header_value(run_id);
+    let header_kind = sanitize_message_header_value(&kind.replace('_', "-"));
+    let mut details = serde_json::json!({ "runId": run_id, "kind": kind, "detail": detail });
+    if let Some(node) = node {
+        details["node"] = serde_json::json!(node);
+    }
+    pa_types::session::CustomMessage {
+        custom_type: FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE.to_string(),
+        content: UserContent::Text(format!(
+            "[factory-progress run:{header_run}] {header_kind}: {detail}"
+        )),
+        display: true,
+        details: Some(details),
         timestamp,
         rest: serde_json::Map::default(),
     }
@@ -323,9 +465,12 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                     SESSION_SLASH_COMMAND_CUSTOM_TYPE
                         | SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE
                         | COMPACTION_OUTCOME_CUSTOM_TYPE
+                        | MCP_CONNECTION_OUTCOME_CUSTOM_TYPE
                         | REFINEMENT_OUTCOME_CUSTOM_TYPE
                         | PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE
                         | crate::prompts::model_prompts::MODEL_PROMPT_ERROR_CUSTOM_TYPE
+                        | super::skill_problems_notice::SKILL_PROBLEMS_CUSTOM_TYPE
+                        | super::model_resolution_notice::MODEL_RESOLUTION_WARNING_CUSTOM_TYPE
                 ) {
                     continue;
                 }
@@ -476,6 +621,25 @@ mod tests {
         assert!(convert_to_llm(&[AgentMessage::Custom(message)]).is_empty());
     }
 
+    /// TS `MCP_CONNECTION_OUTCOME_CUSTOM_TYPE`: the durable MCP
+    /// login/disconnect line is bookkeeping, never model context.
+    #[test]
+    fn mcp_connection_outcome_row_is_never_context() {
+        // The literal is the on-disk value a TS-era session file carries.
+        let message = pa_types::session::CustomMessage {
+            custom_type: "mcp_connection_outcome".to_string(),
+            content: UserContent::Text("Connected acme (12 tools verified).".to_string()),
+            display: true,
+            details: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        };
+        assert!(
+            convert_to_llm(&[AgentMessage::Custom(message)]).is_empty(),
+            "the MCP connection outcome row must drop out of model context"
+        );
+    }
+
     #[test]
     fn bash_output_fences_and_status() {
         let rendered = bash_output_to_text(
@@ -616,6 +780,81 @@ state
     }
 
     #[test]
+    fn background_cell_videos_survive_loop_and_provider_conversion() {
+        use crate::tools::tool_definition::ToolContentBlock;
+
+        let attachments = [
+            ToolContentBlock::Video {
+                data: "bXA0".to_string(),
+                mime_type: "video/mp4".to_string(),
+            },
+            ToolContentBlock::Video {
+                data: "d2VibQ==".to_string(),
+                mime_type: "video/webm".to_string(),
+            },
+        ];
+        let row = create_background_cell_completion_message(
+            "cell-video",
+            "ok",
+            1_234,
+            "wait-budget:200",
+            "finished",
+            &attachments,
+            42,
+        );
+        let loop_row: pa_agent::types::AgentMessage =
+            serde_json::from_value(serde_json::to_value(AgentMessage::Custom(row)).unwrap())
+                .unwrap();
+        let converted = loop_convert_to_llm(vec![loop_row]);
+        let [pa_agent::types::Message::User(user)] = converted.as_slice() else {
+            panic!("the rich completion must reach the loop: {converted:?}");
+        };
+        assert_eq!(user.timestamp, 42);
+        assert_eq!(
+            user.content,
+            pa_agent::types::UserContent::Parts(vec![
+                pa_agent::types::UserPart::Text(pa_agent::types::TextContent {
+                    text: "[cell-done id:cell-video status:ok duration:1.2s]\n\nfinished"
+                        .to_string(),
+                    text_signature: None,
+                }),
+                pa_agent::types::UserPart::Video(pa_agent::types::VideoContent {
+                    data: "bXA0".to_string(),
+                    mime_type: "video/mp4".to_string(),
+                }),
+                pa_agent::types::UserPart::Video(pa_agent::types::VideoContent {
+                    data: "d2VibQ==".to_string(),
+                    mime_type: "video/webm".to_string(),
+                }),
+            ])
+        );
+        let provider: pa_types::ai::Message =
+            serde_json::from_value(serde_json::to_value(&converted[0]).unwrap()).unwrap();
+        let pa_types::ai::Message::User(provider) = provider else {
+            panic!("expected provider user message");
+        };
+        assert_eq!(provider.timestamp, 42);
+        assert_eq!(
+            provider.content,
+            UserContent::Blocks(vec![
+                text_block(
+                    "[cell-done id:cell-video status:ok duration:1.2s]\n\nfinished".to_string(),
+                ),
+                UserContentBlock::Video(pa_types::ai::VideoContent {
+                    data: "bXA0".to_string(),
+                    mime_type: "video/mp4".to_string(),
+                    rest: serde_json::Map::default(),
+                }),
+                UserContentBlock::Video(pa_types::ai::VideoContent {
+                    data: "d2VibQ==".to_string(),
+                    mime_type: "video/webm".to_string(),
+                    rest: serde_json::Map::default(),
+                }),
+            ])
+        );
+    }
+
+    #[test]
     fn heartbeat_prompt_message_matches_the_ts_shape() {
         let job = AgentCronJob {
             id: "job-1".to_string(),
@@ -708,6 +947,30 @@ state
             if text.starts_with("[bash-done pid:11 exit:2]\n\nCommand: \"echo \\\"done\\\" && exit 2\"")));
         let details = message.details.unwrap();
         assert_eq!(details["exitCode"], 2);
+        assert!(details.get("stopped").is_none());
+
+        // Explicit-stop provenance preserves raw exitCode while annotating stopped.
+        let stopped_win =
+            create_async_bash_completion_message_with_provenance(42, "sleep 30", 1, true, 3_000);
+        assert_eq!(
+            stopped_win.content,
+            UserContent::Text(
+                "[bash-done pid:42 exit:1 stopped:true]\n\nCommand: \"sleep 30\"".to_string()
+            )
+        );
+        let details = stopped_win.details.unwrap();
+        assert_eq!(details["exitCode"], 1);
+        assert_eq!(details["stopped"], true);
+
+        // Exit 0 remains unchanged even when stopped is passed as true.
+        let zero = create_async_bash_completion_message_with_provenance(43, "true", 0, true, 4_000);
+        assert_eq!(
+            zero.content,
+            UserContent::Text("[bash-done pid:43 exit:0]\n\nCommand: \"true\"".to_string())
+        );
+        let details = zero.details.unwrap();
+        assert_eq!(details["exitCode"], 0);
+        assert!(details.get("stopped").is_none());
     }
 
     #[test]

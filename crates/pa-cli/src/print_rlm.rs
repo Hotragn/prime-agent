@@ -39,7 +39,8 @@ use crate::print_runtime::{ChildEngineOverrides, ChildLane, FauxChildQueue, Head
 
 /// Everything a spawned child inherits from the print invocation: the
 /// invocation's own config (cwd, agent dir, prompt/skill paths) and the
-/// parsed faux script when the run is scripted.
+/// parsed faux script when the run is scripted. A child spawned with a
+/// `cwd` gets a copy carrying that cwd.
 pub(crate) struct PrintRecipe {
     pub options: crate::mode::RunOptions,
     pub faux: Option<Value>,
@@ -72,6 +73,9 @@ pub(crate) struct InlineSessionNode {
     /// The session's engine, set right after the build (the host is
     /// passed into the engine config before the engine exists).
     engine: OnceLock<Weak<SessionEngine>>,
+    /// Receipt callbacks must finish before the print tree can report quiescence.
+    pending_receipts: std::sync::atomic::AtomicUsize,
+    late_receipt_error: std::sync::Mutex<Option<String>>,
     /// Fired on every event the quiescence drive waits for: a delivered
     /// message, a child's settle, a re-run, a disposal.
     pub(crate) activity: Notify,
@@ -141,6 +145,9 @@ impl InlineSessionNode {
 /// One spawned child: its node, engine, driver task, and live state.
 pub(crate) struct InlineChild {
     pub(crate) rlm_child_id: String,
+    /// A factory state's child: the factory reads its settle through
+    /// collect, so no terminal notice reaches the parent.
+    factory: bool,
     pub(crate) node: Arc<InlineSessionNode>,
     pub(crate) engine: Arc<SessionEngine>,
     /// The child's model and request auth (the drive's boundary calls).
@@ -158,6 +165,8 @@ struct InlineChildState {
     answer_text: Option<String>,
     error: Option<String>,
     started_at_ms: u64,
+    /// When the run settled: a settled child's duration stops here.
+    settled_at_ms: Option<u64>,
     /// An agent message to the parent arrived since the task was
     /// admitted; the no-reply terminal notice is withheld once set.
     replied_since_task: bool,
@@ -196,6 +205,8 @@ pub(crate) fn root_node(
         parent: None,
         children: Mutex::new(Vec::new()),
         engine: OnceLock::new(),
+        pending_receipts: std::sync::atomic::AtomicUsize::new(0),
+        late_receipt_error: std::sync::Mutex::new(None),
         activity: Notify::new(),
         recipe: Arc::new(PrintRecipe {
             options: options.clone(),
@@ -234,10 +245,70 @@ pub(crate) fn inline_subagent_wiring(
     (Arc::new(InlineHost(Arc::clone(node))), handlers)
 }
 
+/// The late fire-and-forget `agent_message.send` receipt sink: the
+/// receipt records through the node's adopted engine (the engine is
+/// published by `adopt_built_engine` right after the build).
+pub(crate) fn late_sent_agent_message_sink(
+    node: &Arc<InlineSessionNode>,
+) -> pa_core::LateSentAgentMessageHandler {
+    let node = Arc::clone(node);
+    Arc::new(move |tool_call_id, message| {
+        // Account on the whole ancestor chain before spawning: even a previously
+        // settled child may receive a late callback while the root is parking.
+        let mut pending_nodes = Vec::new();
+        let mut current = Some(Arc::clone(&node));
+        while let Some(current_node) = current {
+            current_node
+                .pending_receipts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Admission must wake an already armed zero-count quiescence scan;
+            // waiting only for completion leaves a window for false success.
+            current_node.activity.notify_waiters();
+            current = current_node.parent_node();
+            pending_nodes.push(current_node);
+        }
+        let node = Arc::clone(&node);
+        let tool_call_id = tool_call_id.to_string();
+        tokio::spawn(async move {
+            let failure = record_late_sent_receipt(node, tool_call_id, message)
+                .await
+                .err()
+                .map(|error| format!("{error:#}"));
+            for pending_node in pending_nodes {
+                if let Some(error) = &failure {
+                    *pending_node.late_receipt_error.lock().unwrap() = Some(error.clone());
+                }
+                pending_node
+                    .pending_receipts
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                pending_node.activity.notify_waiters();
+            }
+        });
+    })
+}
+
+/// Record one late receipt through the node's adopted engine; the sync
+/// sink spawns this, but correctness no longer depends on its timing.
+async fn record_late_sent_receipt(
+    node: Arc<InlineSessionNode>,
+    tool_call_id: String,
+    message: pa_core::kernel::shared::KernelSentAgentMessage,
+) -> anyhow::Result<()> {
+    let Some(engine) = node.engine.get().and_then(Weak::upgrade) else {
+        anyhow::bail!("late receipt arrived without a live print session engine");
+    };
+    engine
+        .record_late_sent_agent_message(&tool_call_id, message)
+        .await
+}
+
 // The quiescence drive
 
 /// Whether one child has live work (TS `child.isSessionActive`): not
-/// settled, or a delivered row waiting in its lane, or a turn streaming.
+/// settled, or a delivered row waiting in its lane, or a turn
+/// streaming. (Live background bash is a child's own-drive hold, via
+/// [`has_unsettled_rlm_work`]'s engine arm — a child never settles with
+/// a live background command, so it needs no arm here.)
 /// The quiescence predicate, the collect wait, and the roster rows all
 /// read this one fact — never a second bookkeeping writer — so a
 /// follow-up delivered to a settled child reads unsettled until its
@@ -247,7 +318,13 @@ async fn child_is_unsettled(child: &Arc<InlineChild>) -> bool {
     if child.node.is_disposed() {
         return false;
     }
-    if !child.state.lock().await.settled {
+    if child
+        .node
+        .pending_receipts
+        .load(std::sync::atomic::Ordering::SeqCst)
+        > 0
+        || !child.state.lock().await.settled
+    {
         return true;
     }
     let agent = child.engine.session.agent();
@@ -256,11 +333,19 @@ async fn child_is_unsettled(child: &Arc<InlineChild>) -> bool {
 
 /// Whether inline subagent work is unsettled (TS
 /// `_hasUnsettledRlmQuiescenceWork`): a running child, a delivered row
-/// waiting in a child's lane, or a row queued on the root's own agent.
+/// waiting in a child's lane, or a row queued on the root's own agent,
+/// plus live background bash on either (TS `isSessionActive`).
 /// The goal/autonomous continuation gates and the drive's return read
 /// this one predicate: the live session state — not a bookkeeping flag
 /// alone — is the fact (TS `child.isSessionActive`).
 pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> bool {
+    if node
+        .pending_receipts
+        .load(std::sync::atomic::Ordering::SeqCst)
+        > 0
+    {
+        return true;
+    }
     for child in node.children.lock().await.iter() {
         if child_is_unsettled(child).await {
             return true;
@@ -269,7 +354,9 @@ pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> boo
     node.engine
         .get()
         .and_then(Weak::upgrade)
-        .is_some_and(|engine| engine.session.agent().has_queued_messages())
+        .is_some_and(|engine| {
+            engine.session.agent().has_queued_messages() || engine.has_background_bash()
+        })
 }
 
 /// Drive one inline session to quiescence: drain delivered messages as
@@ -283,7 +370,6 @@ pub(crate) async fn drive_to_quiescence(
     boundary: &mut TurnBoundary,
     model: &Model,
     api_key: Option<String>,
-    global_harness_dir: std::path::PathBuf,
 ) -> Result<bool, String> {
     let mut drained = false;
     loop {
@@ -296,6 +382,9 @@ pub(crate) async fn drive_to_quiescence(
         let notified = node.activity.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        if let Some(error) = node.late_receipt_error.lock().unwrap().clone() {
+            return Err(error);
+        }
         let agent = engine.session.agent();
         let streaming = agent.state().await.is_streaming;
         if !streaming && agent.has_queued_messages() {
@@ -308,7 +397,7 @@ pub(crate) async fn drive_to_quiescence(
                 .map_err(|error| format!("{error:#}"))?;
             agent.wait_for_idle().await;
             boundary
-                .run_at_settled_turn(engine, model, api_key.clone(), global_harness_dir.clone())
+                .run_at_settled_turn(engine, model, api_key.clone())
                 .await?;
             drained = true;
             continue;
@@ -333,9 +422,6 @@ pub(crate) async fn drive_to_quiescence(
 /// keep listening — a settled child re-runs on a later message until it
 /// is disposed or deleted (TS `child.isSessionActive`).
 async fn drive_child(child: Arc<InlineChild>) {
-    let global_harness_dir = pa_core::refinement::get_global_harness_state_dir(
-        &child.node.recipe.options.config.agent_dir,
-    );
     loop {
         let mut boundary = TurnBoundary::new(/*json_mode*/ false);
         let run_error = drive_to_quiescence(
@@ -344,7 +430,6 @@ async fn drive_child(child: Arc<InlineChild>) {
             &mut boundary,
             &child.model,
             child.api_key.clone(),
-            global_harness_dir.clone(),
         )
         .await
         .err();
@@ -368,6 +453,7 @@ async fn drive_child(child: Arc<InlineChild>) {
         }
         let mut state = child.state.lock().await;
         state.settled = false;
+        state.settled_at_ms = None;
         state.status = "running";
         state.started_at_ms = crate::util_time::now_ms();
         state.error = None;
@@ -420,6 +506,7 @@ async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
             return;
         }
         state.settled = true;
+        state.settled_at_ms = Some(crate::util_time::now_ms());
         state.answer_text = answer.map(|text| cap_text(&text, ANSWER_TEXT_MAX_CHARS));
         let notice = if let Some(error) = run_error.or(terminal_error) {
             state.status = "error";
@@ -451,7 +538,7 @@ async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
         // can observe the settled child before the parent's queue holds its
         // row — the quiescence check reads the child state before the
         // parent's queue and cannot return through the gap.
-        if let (Some(parent), Some(notice)) = (&parent, notice) {
+        if let (Some(parent), Some(notice)) = (&parent, notice.filter(|_| !child.factory)) {
             let delivered = match serde_json::to_value(notice) {
                 Ok(value) => deliver_row(parent, value),
                 Err(error) => Err(anyhow::anyhow!(
@@ -551,7 +638,21 @@ impl RlmSubagentHost for InlineHost {
             if node.depth >= node.max_depth {
                 return Err(rlm_depth_limit_error(node.depth, node.max_depth));
             }
-            let recipe = Arc::clone(&node.recipe);
+            let recipe = match request.cwd.as_deref() {
+                None => Arc::clone(&node.recipe),
+                Some(requested) => {
+                    let mut options = node.recipe.options.clone();
+                    options.config.cwd = pa_daemon::rlm_child_model::resolve_child_cwd(
+                        &options.config.cwd,
+                        Some(requested),
+                        "rlm.spawn",
+                    )?;
+                    Arc::new(PrintRecipe {
+                        options,
+                        faux: node.recipe.faux.clone(),
+                    })
+                }
+            };
             let config = &recipe.options.config;
             let child_id = format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
             let name = request.name.clone().unwrap_or_else(|| {
@@ -636,14 +737,14 @@ impl RlmSubagentHost for InlineHost {
                 )
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
                 let auth = pa_core::auth::AuthStorage::create(&config.agent_dir);
-                let mut registry = pa_core::models::ModelRegistry::create(
+                let registry = pa_core::models::ModelRegistry::create(
                     auth,
                     config.agent_dir.join("models.json"),
                 );
-                registry.load_private_authorization_from_cache();
                 let all: Vec<Model> = registry.get_all().to_vec();
-                let resolved =
-                    pa_core::models::resolve_cli_model(/*cli_provider*/ None, &selector, &all);
+                let resolved = crate::print_runtime::resolve_cli_model_warning_to_stderr(
+                    /*cli_provider*/ None, &selector, &all,
+                );
                 if let Some(error) = resolved.error {
                     return Err(anyhow::Error::msg(error));
                 }
@@ -700,6 +801,8 @@ impl RlmSubagentHost for InlineHost {
                 parent: Some(Arc::downgrade(&node)),
                 children: Mutex::new(Vec::new()),
                 engine: OnceLock::new(),
+                pending_receipts: std::sync::atomic::AtomicUsize::new(0),
+                late_receipt_error: std::sync::Mutex::new(None),
                 activity: Notify::new(),
                 recipe: Arc::clone(&recipe),
                 disposed: std::sync::atomic::AtomicBool::new(false),
@@ -710,6 +813,11 @@ impl RlmSubagentHost for InlineHost {
                 thinking,
                 semantic_parent_session_id: Some(node.session_id.clone()),
                 spawned_by_request_id: request.spawned_by_request_id.clone(),
+                factory_child: request.factory.is_some(),
+                factory_contract: request
+                    .factory
+                    .as_ref()
+                    .and_then(|factory| factory.contract.clone()),
             };
             let headless = crate::print_runtime::build_engine(
                 &recipe.options,
@@ -724,6 +832,7 @@ impl RlmSubagentHost for InlineHost {
             let _ = child_node.engine.set(Arc::downgrade(&engine));
             let child = Arc::new(InlineChild {
                 rlm_child_id: child_id.clone(),
+                factory: request.factory.is_some(),
                 node: Arc::clone(&child_node),
                 engine: Arc::clone(&engine),
                 model: headless.model,
@@ -735,6 +844,7 @@ impl RlmSubagentHost for InlineHost {
                     answer_text: None,
                     error: None,
                     started_at_ms: crate::util_time::now_ms(),
+                    settled_at_ms: None,
                     replied_since_task: false,
                 }),
             });
@@ -754,7 +864,10 @@ impl RlmSubagentHost for InlineHost {
             // (TS `spawnMessage`), delivered through the one steer path.
             let kickoff_content = format!("[task from parent]\n\n{}", request.prompt);
             let kickoff_row = create_agent_session_message_row(&AgentSessionMessageRowPayload {
-                id: &format!("spawn:{child_id}"),
+                id: &format!(
+                    "{}{child_id}",
+                    pa_core::session_engine::agent_messaging::SPAWN_KICKOFF_ID_PREFIX
+                ),
                 prompt: &kickoff_content,
                 message: &request.prompt,
                 from: &node.endpoint(),
@@ -808,6 +921,7 @@ impl RlmSubagentHost for InlineHost {
                 let mut state = child.state.lock().await;
                 state.settled = true;
                 if was_running {
+                    state.settled_at_ms = Some(crate::util_time::now_ms());
                     state.status = "cancelled";
                     state.error = Some("Deleted by parent orchestrator".to_string());
                 }
@@ -862,11 +976,20 @@ impl RlmSubagentHost for InlineHost {
                         session_dir: Some(child.node.session_dir.clone()),
                         status: if unsettled { "running" } else { state.status },
                         settled: !unsettled,
+                        // The inline settle already waits out background bash
+                        // (a child never settles with a live background
+                        // command), so a factory child's task work is busy
+                        // exactly while the child is unsettled.
+                        factory_task_busy: child.factory.then_some(unsettled),
                         answer_preview: state.answer_text.as_deref().map(compact_rlm_text),
                         answer_text: state.answer_text.clone(),
                         error: state.error.clone(),
                         duration_ms: Some(
-                            crate::util_time::now_ms().saturating_sub(state.started_at_ms),
+                            state
+                                .settled_at_ms
+                                .filter(|_| !unsettled)
+                                .unwrap_or_else(crate::util_time::now_ms)
+                                .saturating_sub(state.started_at_ms),
                         ),
                         tool_use_count: None,
                         replied_since_task: Some(state.replied_since_task),
@@ -1146,6 +1269,7 @@ impl AgentMessageController for InlineMessages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pa_core::session_engine::rlm_host::RlmSpawnKind;
 
     fn run_options(directory: &std::path::Path) -> crate::mode::RunOptions {
         crate::mode::RunOptions {
@@ -1159,6 +1283,7 @@ mod tests {
             messages: Vec::new(),
             file_args: Vec::new(),
             daemon_socket: None,
+            a2a: crate::args::A2aArgs::default(),
             list_models: None,
             initial_message: None,
             initial_images: Vec::new(),
@@ -1190,7 +1315,10 @@ mod tests {
             name: Some("late".to_string()),
             model: None,
             thinking: None,
+            kind: RlmSpawnKind::Subagent,
+            cwd: None,
             spawned_by_request_id: None,
+            factory: None,
         });
         std::future::poll_fn(|context| {
             assert!(spawn.as_mut().poll(context).is_pending());
@@ -1206,6 +1334,243 @@ mod tests {
         let error = result.expect_err("a disposed parent must not admit a queued spawn");
         assert!(error.to_string().contains("disposed"), "{error:#}");
         assert_eq!(admitted, 0);
+    }
+
+    /// The fake python tool of the landing test: records one late receipt
+    /// through the print path (the factored async fn) while its cell's
+    /// result row has not landed.
+    struct LateReceiptPythonTool {
+        node: Arc<InlineSessionNode>,
+    }
+
+    impl pa_agent::types::AgentTool for LateReceiptPythonTool {
+        fn name(&self) -> &'static str {
+            "python_repl"
+        }
+
+        fn description(&self) -> &'static str {
+            "Runs a python cell."
+        }
+
+        fn parameters(&self) -> &serde_json::Value {
+            static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| serde_json::json!({ "type": "object", "properties": {} }))
+        }
+
+        fn execute(
+            self: Arc<Self>,
+            tool_call_id: String,
+            _params: serde_json::Value,
+            _signal: pa_agent::abort::AbortSignal,
+            _on_update: pa_agent::types::AgentToolUpdateCallback,
+        ) -> pa_agent::BoxFut<'static, anyhow::Result<pa_agent::types::AgentToolResult>> {
+            let node = Arc::clone(&self.node);
+            Box::pin(async move {
+                record_late_sent_receipt(
+                    node,
+                    tool_call_id,
+                    pa_core::kernel::shared::KernelSentAgentMessage {
+                        id: "agentmsg_1".to_string(),
+                        message: "Ping.".to_string(),
+                        delivery_status: pa_core::kernel::shared::SentDeliveryStatus::Delivered,
+                        receiver_role: Some(pa_core::kernel::shared::ReceiverRole::Parent),
+                        target: pa_core::kernel::shared::SentAgentMessageTarget {
+                            active_session_id: "a1".to_string(),
+                            session_id: "s1".to_string(),
+                            session_name: Some("Worker".to_string()),
+                        },
+                    },
+                )
+                .await?;
+                Ok(pa_agent::types::AgentToolResult::text("cell done"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_receipt_failure_holds_quiescence_and_wakes_the_error_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = run_options(directory.path());
+        let manager = pa_core::session::manager::SessionManager::in_memory(directory.path());
+        let node = root_node(&options, &manager, None);
+        let notified = node.activity.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let sink = late_sent_agent_message_sink(&node);
+        sink(
+            "call-1",
+            pa_core::kernel::shared::KernelSentAgentMessage {
+                id: "agentmsg_1".to_string(),
+                message: "Ping.".to_string(),
+                delivery_status: pa_core::kernel::shared::SentDeliveryStatus::Delivered,
+                receiver_role: Some(pa_core::kernel::shared::ReceiverRole::Parent),
+                target: pa_core::kernel::shared::SentAgentMessageTarget {
+                    active_session_id: "a1".to_string(),
+                    session_id: "s1".to_string(),
+                    session_name: None,
+                },
+            },
+        );
+        assert!(has_unsettled_rlm_work(&node).await);
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, notified)
+                .await
+                .is_ok(),
+            "admission must wake an armed quiescence scan before the recorder runs"
+        );
+        let completed = node.activity.notified();
+        tokio::pin!(completed);
+        completed.as_mut().enable();
+        tokio::time::timeout(std::time::Duration::from_secs(5), completed)
+            .await
+            .expect("receipt completion must wake the parked drive");
+        assert_eq!(
+            node.pending_receipts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(node
+            .late_receipt_error
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap()
+            .contains("without a live print session engine"));
+    }
+
+    #[tokio::test]
+    async fn a_receipt_on_an_idle_child_holds_and_wakes_ancestor_quiescence() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = run_options(directory.path());
+        let manager = pa_core::session::manager::SessionManager::in_memory(directory.path());
+        let root = root_node(&options, &manager, None);
+        let mut child = root_node(&options, &manager, None);
+        Arc::get_mut(&mut child).unwrap().parent = Some(Arc::downgrade(&root));
+        let notified = root.activity.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        late_sent_agent_message_sink(&child)(
+            "call-1",
+            pa_core::kernel::shared::KernelSentAgentMessage {
+                id: "agentmsg_1".to_string(),
+                message: "Ping.".to_string(),
+                delivery_status: pa_core::kernel::shared::SentDeliveryStatus::Delivered,
+                receiver_role: Some(pa_core::kernel::shared::ReceiverRole::Parent),
+                target: pa_core::kernel::shared::SentAgentMessageTarget {
+                    active_session_id: "a1".to_string(),
+                    session_id: "s1".to_string(),
+                    session_name: None,
+                },
+            },
+        );
+        // Even with no active child turn in the root's roster, pending work holds it.
+        assert!(has_unsettled_rlm_work(&root).await);
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, notified)
+                .await
+                .is_ok(),
+            "child receipt admission must wake the ancestor before recording starts"
+        );
+        let completed = root.activity.notified();
+        tokio::pin!(completed);
+        completed.as_mut().enable();
+        tokio::time::timeout(std::time::Duration::from_secs(5), completed)
+            .await
+            .expect("a child's completed recorder must wake its ancestor");
+        assert_eq!(
+            root.pending_receipts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(root
+            .late_receipt_error
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap()
+            .contains("without a live print session engine"));
+    }
+
+    #[tokio::test]
+    async fn late_receipts_record_through_the_print_path_apply_on_landing() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = run_options(directory.path());
+        std::fs::create_dir_all(&options.config.agent_dir).unwrap();
+        let manager = pa_core::session::manager::SessionManager::persisted(
+            directory.path(),
+            &directory.path().join("sessions"),
+        );
+        let script = json!({
+            "responses": [
+                { "content": [
+                    { "type": "toolCall", "id": "call-1", "name": "python_repl", "arguments": {} }
+                ] },
+                "all done",
+            ],
+        });
+        let node = root_node(&options, &manager, Some(script.clone()));
+        let headless = crate::print_runtime::build_engine(
+            &options,
+            Some(&script),
+            Some(manager),
+            "print",
+            &HeadlessEmbedding::Root {
+                node: Arc::clone(&node),
+            },
+        )
+        .await
+        .unwrap();
+        let engine = Arc::new(headless.engine);
+        adopt_built_engine(&node, &engine, &headless.model).await;
+        // The scripted turn runs a fake python tool in place of the
+        // kernel-backed one: the tool records the receipt while its cell's
+        // result row has not landed.
+        engine
+            .session
+            .agent()
+            .set_tools(vec![Arc::new(LateReceiptPythonTool {
+                node: Arc::clone(&node),
+            })])
+            .await;
+
+        let outcome = engine
+            .prompt(
+                "run the cell",
+                pa_core::session_engine::PromptOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, pa_core::session_engine::PromptOutcome::Prompt);
+        engine.session.agent().wait_for_idle().await;
+
+        // The landed row carries the receipt in live state.
+        let state = engine.session.agent().state().await;
+        let result = state
+            .messages
+            .iter()
+            .find_map(|row| match row {
+                pa_agent::types::AgentMessage::Standard(pa_agent::types::Message::ToolResult(
+                    result,
+                )) if result.tool_call_id == "call-1" => Some(result.clone()),
+                _ => None,
+            })
+            .expect("the landed tool result");
+        let details = result.details.as_ref().expect("the receipt rides the row");
+        assert_eq!(
+            details["sentAgentMessages"][0]["id"], "agentmsg_1",
+            "the live state row carries the receipt"
+        );
+
+        let entries = engine.session.entries().await;
+        assert!(
+            entries.iter().any(|entry| matches!(
+                entry,
+                pa_types::session::FileEntry::Custom { payload, .. }
+                    if payload.custom_type == "ipython_sent_agent_message"
+            )),
+            "the receipt persists as a custom entry"
+        );
+        engine.dispose_kernel().await;
     }
 
     #[tokio::test]

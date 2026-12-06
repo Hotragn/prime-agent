@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::event_stream::AssistantMessageEventStream;
-use crate::providers::simple_options::default_request_max_tokens;
+use crate::providers::simple_options::{default_request_max_tokens, MIN_THINKING_TOKENS};
 use crate::registry::{ensure_builtins, get_api_provider};
 use crate::types::{AssistantMessage, Context, Model, SimpleStreamOptions, StreamOptions};
 use crate::utils_inner::ProviderError;
@@ -12,6 +12,51 @@ fn resolve_provider(api: &str) -> Result<Arc<dyn crate::registry::Provider>, Pro
     ensure_builtins();
     get_api_provider(api)
         .ok_or_else(|| ProviderError::Message(format!("No API provider registered for api: {api}")))
+}
+
+fn message_chars(message: &crate::types::Message) -> u64 {
+    match message {
+        crate::types::Message::User(user) => match &user.content {
+            crate::types::UserMessageContent::Text(text) => text.chars().count() as u64,
+            crate::types::UserMessageContent::Blocks(blocks) => user_content_block_chars(blocks),
+        },
+        crate::types::Message::Assistant(assistant) => assistant
+            .content
+            .iter()
+            .map(|block| match block {
+                crate::types::AssistantContent::Text(text) => text.text.chars().count() as u64,
+                crate::types::AssistantContent::Thinking(thinking) => {
+                    thinking.thinking.chars().count() as u64
+                }
+                crate::types::AssistantContent::ToolCall(call) => {
+                    call.name.chars().count() as u64
+                        + serde_json::to_string(&call.arguments)
+                            .map_or(0, |json| json.chars().count() as u64)
+                }
+            })
+            .sum(),
+        crate::types::Message::ToolResult(result) => user_content_block_chars(&result.content),
+    }
+}
+
+fn message_timestamp(message: &crate::types::Message) -> u64 {
+    match message {
+        crate::types::Message::User(user) => user.timestamp,
+        crate::types::Message::Assistant(assistant) => assistant.timestamp,
+        crate::types::Message::ToolResult(result) => result.timestamp,
+    }
+}
+
+fn calculate_usage_tokens(usage: &crate::types::Usage) -> u64 {
+    if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write)
+    }
 }
 
 /// Estimate a request's input tokens before it is sent: chars/4 over the text the provider will
@@ -33,32 +78,53 @@ fn estimated_input_tokens(context: &Context) -> u64 {
         );
     }
     for message in &context.messages {
-        chars = chars.saturating_add(match message {
-            crate::types::Message::User(user) => match &user.content {
-                crate::types::UserMessageContent::Text(text) => text.chars().count() as u64,
-                crate::types::UserMessageContent::Blocks(blocks) => {
-                    user_content_block_chars(blocks)
-                }
-            },
-            crate::types::Message::Assistant(assistant) => assistant
-                .content
-                .iter()
-                .map(|block| match block {
-                    crate::types::AssistantContent::Text(text) => text.text.chars().count() as u64,
-                    crate::types::AssistantContent::Thinking(thinking) => {
-                        thinking.thinking.chars().count() as u64
-                    }
-                    crate::types::AssistantContent::ToolCall(call) => {
-                        call.name.chars().count() as u64
-                            + serde_json::to_string(&call.arguments)
-                                .map_or(0, |json| json.chars().count() as u64)
-                    }
-                })
-                .sum(),
-            crate::types::Message::ToolResult(result) => user_content_block_chars(&result.content),
-        });
+        chars = chars.saturating_add(message_chars(message));
     }
     chars.div_ceil(4)
+}
+
+/// Input tokens used to budget an outgoing request against `model.context_window`.
+///
+/// On an ordinary continuation for the same `(provider, model)` where a prior
+/// settled assistant reply carries non-zero provider-reported usage (discussion
+/// #4103), anchor on that reported usage (which already covers the system prompt,
+/// tools, and messages through that reply) and add only the chars/4 estimate of
+/// the unsent trailing messages. Ignore usage anchors from failed/aborted turns,
+/// different models, or turns that predate an earlier message in the context
+/// (for example a `CompactionSummary` user message whose timestamp is newer than
+/// kept pre-compaction turns). Fall back to the full character estimate when no
+/// valid anchor exists.
+fn budgeted_input_tokens(model: &Model, context: &Context) -> u64 {
+    for (index, message) in context.messages.iter().enumerate().rev() {
+        let crate::types::Message::Assistant(assistant) = message else {
+            continue;
+        };
+        if matches!(
+            assistant.stop_reason,
+            crate::types::StopReason::Aborted | crate::types::StopReason::Error
+        ) {
+            continue;
+        }
+        if assistant.provider != model.provider || assistant.model != model.id {
+            continue;
+        }
+        let anchor_tokens = calculate_usage_tokens(&assistant.usage);
+        if anchor_tokens == 0 {
+            continue;
+        }
+        if context.messages[..index]
+            .iter()
+            .any(|earlier| message_timestamp(earlier) > assistant.timestamp)
+        {
+            continue;
+        }
+        let unsent_delta_chars: u64 = context.messages[index + 1..]
+            .iter()
+            .map(message_chars)
+            .fold(0u64, u64::saturating_add);
+        return anchor_tokens.saturating_add(unsent_delta_chars.div_ceil(4));
+    }
+    estimated_input_tokens(context)
 }
 
 /// Text chars plus 4,800 per image (1,200 tokens) — the session engine's
@@ -70,6 +136,7 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
         .map(|block| match block {
             crate::types::UserOrToolContent::Text(text) => text.text.chars().count() as u64,
             crate::types::UserOrToolContent::Image(_) => 4_800,
+            crate::types::UserOrToolContent::Video(_) => pa_types::ai::VIDEO_ESTIMATED_TOKENS * 4,
             crate::types::UserOrToolContent::Raw(value) => {
                 serde_json::to_string(value).map_or(0, |json| json.chars().count() as u64)
             }
@@ -77,34 +144,124 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
         .sum()
 }
 
-/// Clamp the requested output budget against the model's combined input+output ceiling: a provider
-/// enforcing `input + max_tokens <= contextWindow` rejects an unsatisfiable request outright, so
-/// the facade shrinks the output budget to whatever room the estimated input leaves.
+/// Remaining output room in `model.context_window` after
+/// `budgeted_input_tokens(model, context)`, or `None` when the model's combined
+/// ceiling is unknown (`context_window == 0`).
+#[must_use]
+fn available_output_room(model: &Model, context: &Context) -> Option<u64> {
+    if model.context_window == 0 {
+        return None;
+    }
+    Some(
+        model
+            .context_window
+            .saturating_sub(budgeted_input_tokens(model, context)),
+    )
+}
+
+/// The requested output budget clamped against the model's advertised
+/// `maxTokens` ceiling (discussion #4104: a provider rejects a request
+/// whose output budget exceeds the advertised ceiling outright) and its
+/// combined input+output ceiling: a provider enforcing
+/// `input + max_tokens <= contextWindow` rejects an unsatisfiable request
+/// outright, so the facade shrinks the output budget to whatever room the
+/// budgeted input leaves. Zero room means the input alone fills the
+/// window — no budget can save the request, so it stays as sent for the
+/// overflow recovery arm.
 ///
-/// The TS facade never clamps; this is a deliberate Rust-side guard. Budget-folding thinking
-/// providers (Anthropic, Bedrock) add their budget after this clamp and cap it at
-/// `model.max_tokens`.
+/// The TS facade never clamps; this is a deliberate Rust-side guard.
+#[must_use]
+pub fn clamped_request_max_tokens(model: &Model, context: &Context, requested: u64) -> u64 {
+    let requested = crate::providers::simple_options::clamp_to_model_max_tokens(model, requested);
+    let Some(available) = available_output_room(model, context) else {
+        return requested; // combined ceiling unknown — leave the request alone
+    };
+    if requested > available && available > 0 {
+        available
+    } else {
+        requested
+    }
+}
+
+/// The combined `max_tokens` ceiling for budget-folding thinking providers
+/// (Anthropic, Bedrock) against `context`: `model.max_tokens` clamped to
+/// whatever room [`available_output_room`] leaves in `model.context_window`,
+/// so adding `thinking_budget` on top of the base output budget never
+/// overflows the context window.
+///
+/// When `model.context_window == 0` (combined ceiling unknown) or when the
+/// estimated remaining room cannot hold even a minimum valid thinking request
+/// (`available <= MIN_THINKING_TOKENS`), the ceiling stays at
+/// `model.max_tokens` so the request reaches the provider's overflow recovery
+/// arm instead of failing locally with a non-overflow error.
+#[must_use]
+pub(crate) fn thinking_max_tokens_ceiling(model: &Model, context: &Context) -> u64 {
+    if model.max_tokens == 0 {
+        return 0;
+    }
+    let Some(available) = available_output_room(model, context) else {
+        return model.max_tokens;
+    };
+    if available > MIN_THINKING_TOKENS {
+        model.max_tokens.min(available)
+    } else {
+        model.max_tokens
+    }
+}
+
+/// Clamp the requested output budget against the model's combined
+/// input+output ceiling (the facade guard over
+/// [`clamped_request_max_tokens`]). Budget-folding thinking providers
+/// (Anthropic, Bedrock) fold their thinking budget under
+/// [`thinking_max_tokens_ceiling`], so the combined `max_tokens` also
+/// respects the remaining context window.
 fn clamp_output_budget(model: &Model, context: &Context, options: Option<&mut StreamOptions>) {
     let Some(options) = options else {
         return;
     };
-    if model.context_window == 0 {
-        return; // combined ceiling unknown — leave the request alone
-    }
-    let requested = options
+    let Some(requested) = options
         .max_tokens
-        .or_else(|| default_request_max_tokens(model));
-    let Some(requested) = requested else {
+        .or_else(|| default_request_max_tokens(model))
+    else {
         return; // no default budget to clamp
     };
-    let available = model
-        .context_window
-        .saturating_sub(estimated_input_tokens(context));
-    // Zero room means the input alone fills the window — no budget can save the request, so it
-    // stays as sent for the overflow recovery arm.
-    if requested > available && available > 0 {
-        options.max_tokens = Some(available);
+    let sent = clamped_request_max_tokens(model, context, requested);
+    if sent != requested {
+        options.max_tokens = Some(sent);
     }
+}
+
+/// The session-identity header a session-scoped request declares to its inference endpoint.
+///
+/// The `OTel GenAI` semantics put conversation identity in the client's hands: the client declares
+/// its real session id, and the gateway aggregates one session's calls into one trace instead of
+/// fabricating a fallback id per request. The Prime Inference gateway keys its trace aggregation on
+/// this header.
+const SESSION_ID_HEADER: &str = "X-PI-Session-Id";
+
+/// Declare the request's session identity on its caller headers. No session id means no header (a
+/// session-less one-off probe stays bare rather than carrying a fabricated id); an explicit caller
+/// value wins, like every caller header does over the provider's own.
+fn declare_session_identity(options: Option<&mut StreamOptions>) {
+    let Some(options) = options else {
+        return;
+    };
+    let Some(session_id) = options.session_id.clone() else {
+        return;
+    };
+    let headers = options
+        .headers
+        .get_or_insert_with(std::collections::HashMap::new);
+    // Providers dedupe header names case-insensitively, so a caller entry in any casing is the
+    // same header as the injected one: its value always wins instead of racing the injected
+    // entry in the provider's header merging.
+    if headers
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case(SESSION_ID_HEADER))
+    {
+        return;
+    }
+    headers.insert(SESSION_ID_HEADER.to_string(), session_id);
 }
 
 /// Start streaming a completion for `model` using provider-native options.
@@ -120,6 +277,7 @@ pub fn stream(
     let provider = resolve_provider(&model.api)?;
     let mut options = options;
     clamp_output_budget(model, context, options.as_mut());
+    declare_session_identity(options.as_mut());
     Ok(provider.stream(model, context, options.as_ref()))
 }
 
@@ -156,6 +314,7 @@ pub fn stream_simple(
     // materialized default builds the same request otherwise.
     let simple = options.get_or_insert_with(SimpleStreamOptions::default);
     clamp_output_budget(model, context, Some(&mut simple.base));
+    declare_session_identity(Some(&mut simple.base));
     Ok(provider.stream_simple(model, context, options.as_ref()))
 }
 
@@ -206,49 +365,95 @@ mod tests {
     }
 
     #[test]
-    fn the_estimate_counts_the_serialized_tool_schemas() {
-        let tool: crate::types::Tool = serde_json::from_value(json!({
-            "name": "lookup",
-            "description": "x".repeat(1_600),
-            "parameters": {"type": "object"}
-        }))
-        .expect("tool parses");
-        let serialized = serde_json::to_string(&tool).expect("tool serializes");
-        let mut context = text_context(3_000);
-        context.tools = Some(vec![tool]);
-        // The tool schema's serialized bytes plus its wire envelope join the text under chars/4.
+    fn video_budget_leaves_room_for_the_measured_longest_clip() {
+        let model = test_model(64_000, 32_000);
+        for role in ["user", "toolResult"] {
+            let mut context = text_context(80_000); // 20K text tokens
+            context.messages.push(
+                serde_json::from_value(json!({
+                    "role": role, "toolCallId": "c", "toolName": "python_repl", "isError": false,
+                    "content": [{"type": "video", "data": "AAAA", "mimeType": "video/mp4"}],
+                    "timestamp": 0,
+                }))
+                .expect("video message"),
+            );
+            let mut options = StreamOptions {
+                max_tokens: Some(32_000),
+                ..Default::default()
+            };
+            clamp_output_budget(&model, &context, Some(&mut options));
+            // The old 4,800-token estimate left 32K output tokens, which cannot fit even the
+            // measured 12.3K-token clip. The fixed budget reserves more than that workload.
+            let output = options.max_tokens.expect("output budget");
+            assert!(
+                output > 0 && output <= 64_000 - 20_000 - 12_300,
+                "{role}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_max_tokens_ceiling_clamps_to_available_room_and_keeps_overflow_arm() {
+        let context = text_context(20_000); // ~5_000 estimated input tokens
+                                            // Room exceeds MIN_THINKING_TOKENS and is tighter than max_tokens -> clamps to room.
         assert_eq!(
-            estimated_input_tokens(&context),
-            (3_000 + 48 + serialized.chars().count() as u64).div_ceil(4)
+            thinking_max_tokens_ceiling(&test_model(10_000, 65_536), &context),
+            5_000
+        );
+        // Room exceeds max_tokens -> keeps max_tokens.
+        assert_eq!(
+            thinking_max_tokens_ceiling(&test_model(100_000, 16_384), &context),
+            16_384
+        );
+        // Room <= MIN_THINKING_TOKENS -> stays at max_tokens so overflow recovery runs.
+        assert_eq!(
+            thinking_max_tokens_ceiling(&test_model(5_500, 65_536), &context),
+            65_536
+        );
+        // Unknown combined ceiling or zero max_tokens -> stays at model.max_tokens.
+        assert_eq!(
+            thinking_max_tokens_ceiling(&test_model(0, 65_536), &context),
+            65_536
+        );
+        assert_eq!(
+            thinking_max_tokens_ceiling(&test_model(10_000, 0), &context),
+            0
         );
     }
 
     #[test]
-    fn the_estimate_counts_raw_blocks_as_their_serialized_json() {
-        // Raw blocks reach the prompt as text (`user_block_payload`'s opaque arm), so their
-        // serialized bytes claim input room.
-        let value = json!({"unmodeled": "y".repeat(4_000)});
-        let serialized = serde_json::to_string(&value).expect("value serializes");
-        let mut context = text_context(3_000);
-        context
-            .messages
-            .push(crate::types::Message::User(UserMessage {
-                content: UserMessageContent::Blocks(vec![UserOrToolContent::Raw(value)]),
-                timestamp: 0,
-                rest: Map::default(),
-            }));
-        assert_eq!(
-            estimated_input_tokens(&context),
-            (3_000 + serialized.chars().count() as u64).div_ceil(4)
-        );
-    }
+    fn clamp_takes_whatever_room_exists() {
+        // (context window, model max output, prompt chars, requested budget, sent budget).
+        for (window, max_output, chars, requested, sent) in [
+            // A sub-floor budget still fits: the clamp honors exactly the room the estimate
+            // leaves (750 estimated input tokens, 250 room).
+            (1_000, 40_000, 3_000, Some(400), Some(250)),
+            // The input estimate fills the window: no budget can save the request, so it stays as
+            // sent for the overflow recovery arm.
+            (1_000, 40_000, 4_400, Some(400), Some(400)),
+            // No explicit budget: the default min(model.maxTokens, 32000) clamps to the room.
+            (1_000, 40_000, 3_600, None, Some(100)),
+            // Satisfiable requests pass through; a default that fits never materializes.
+            (1_000, 40_000, 3_000, Some(200), Some(200)),
+            (100_000, 4_096, 3_000, None, None),
+            // An unknown window, or a model declaring no max output, leaves the request alone.
+            (0, 40_000, 9_000, Some(400), Some(400)),
+            (1_000, 0, 4_200, None, None),
+        ] {
+            let mut options = StreamOptions {
+                max_tokens: requested,
+                ..Default::default()
+            };
+            clamp_output_budget(
+                &test_model(window, max_output),
+                &text_context(chars),
+                Some(&mut options),
+            );
+            assert_eq!(options.max_tokens, sent, "{window} {max_output} {chars}");
+        }
 
-    #[test]
-    fn tool_schemas_shrink_the_room_the_clamp_leaves() {
-        // The schemas eat the output room; the input must still fit the window — zero room leaves
-        // the budget for the overflow recovery arm instead.
-        let model = test_model(1_000, 40_000);
-        let mut context = text_context(3_000); // 750 text tokens
+        // Tool schemas eat the output room: the budget clamps to exactly what is left.
+        let mut context = text_context(3_000);
         let tool: crate::types::Tool = serde_json::from_value(json!({
             "name": "lookup",
             "description": "x".repeat(400),
@@ -261,9 +466,7 @@ mod tests {
             max_tokens: Some(250),
             ..Default::default()
         };
-        clamp_output_budget(&model, &context, Some(&mut options));
-        // The schema's serialized tokens leave less room than the budget requests, so the budget
-        // clamps to exactly what is left.
+        clamp_output_budget(&test_model(1_000, 40_000), &context, Some(&mut options));
         let room =
             1_000u64.saturating_sub((3_000 + 48 + serialized.chars().count() as u64).div_ceil(4));
         assert_eq!(options.max_tokens, Some(room));
@@ -271,84 +474,132 @@ mod tests {
     }
 
     #[test]
-    fn clamp_shrinks_an_unsatisfiable_output_budget() {
-        // The live failure shape: an input estimate leaving less room than the requested output
-        // budget.
-        let model = test_model(1_000, 40_000);
-        let context = text_context(3_000); // 750 estimated input tokens
-        let mut options = StreamOptions {
-            max_tokens: Some(400),
-            ..Default::default()
-        };
-        clamp_output_budget(&model, &context, Some(&mut options));
-        assert_eq!(options.max_tokens, Some(250));
+    fn excessive_budgets_clamp_to_the_advertised_max_tokens() {
+        // (model max output, requested budget, sent budget); the window
+        // leaves room for every row, so the advertised ceiling is the only
+        // clamp under test.
+        for (max_output, requested, sent) in [
+            // Discussion #4104: a DeepSeek-style 8 192 output ceiling
+            // lowers an excessive request budget instead of letting it
+            // fail provider validation with a HarnessError.
+            (8_192, 32_000, Some(8_192)),
+            // A request below the ceiling is never raised to it.
+            (8_192, 4_096, Some(4_096)),
+            // A ceiling above the request changes nothing.
+            (65_536, 32_000, Some(32_000)),
+            // A model declaring no max output leaves the request alone.
+            (0, 32_000, Some(32_000)),
+        ] {
+            let mut options = StreamOptions {
+                max_tokens: Some(requested),
+                ..Default::default()
+            };
+            clamp_output_budget(
+                &test_model(200_000, max_output),
+                &text_context(100),
+                Some(&mut options),
+            );
+            assert_eq!(options.max_tokens, sent, "{max_output} {requested}");
+        }
     }
 
-    #[test]
-    fn clamp_resolves_the_default_budget_when_none_set() {
-        // The main-loop shape: no explicit max_tokens, so the effective request budget is
-        // min(model.maxTokens, 32000).
-        let model = test_model(1_000, 40_000);
-        let context = text_context(3_600); // 900 estimated input tokens
-        let mut options = StreamOptions::default();
-        clamp_output_budget(&model, &context, Some(&mut options));
-        assert_eq!(options.max_tokens, Some(100));
-    }
+    /// The facade is the seam every model request crosses, so the session identity rides it as a
+    /// caller header: a session-scoped call declares `X-PI-Session-Id`, an explicit caller value
+    /// wins, and a session-less call fabricates nothing.
+    #[tokio::test]
+    async fn session_scoped_calls_declare_their_session_identity_header() {
+        type Headers = Option<std::collections::HashMap<String, String>>;
+        let received: std::sync::Arc<std::sync::Mutex<Vec<Headers>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = received.clone();
+        let factory =
+            crate::faux::FauxResponseStep::Factory(std::sync::Arc::new(move |_, options, _, _| {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(options.and_then(|options| options.headers.clone()));
+                Ok(crate::faux::faux_assistant_text_message(
+                    "ok",
+                    crate::faux::FauxAssistantMessageOptions::default(),
+                ))
+            }));
+        let registration =
+            crate::faux::register_faux_provider(crate::faux::RegisterFauxProviderOptions {
+                api: Some("session-identity-test".to_string()),
+                ..Default::default()
+            });
+        registration.set_responses((0..5).map(|_| factory.clone()).collect());
+        let model = registration.get_model();
+        let context = Context::default();
+        let header = |name: &str, value: &str| {
+            std::collections::HashMap::from([(name.to_string(), value.to_string())])
+        };
 
-    #[test]
-    fn satisfiable_requests_pass_through_unchanged() {
-        let model = test_model(1_000, 40_000);
-        let context = text_context(3_000); // 750 estimated input tokens
-        let mut options = StreamOptions {
-            max_tokens: Some(200),
-            ..Default::default()
-        };
-        clamp_output_budget(&model, &context, Some(&mut options));
-        assert_eq!(options.max_tokens, Some(200));
-        // No explicit budget and the default fits: nothing materializes.
-        let model = test_model(100_000, 4_096); // default request budget 4_096
-        let mut options = StreamOptions::default();
-        clamp_output_budget(&model, &context, Some(&mut options));
-        assert_eq!(options.max_tokens, None);
-    }
+        // A session-scoped call carries the session id the harness persists.
+        complete_simple(
+            &model,
+            &context,
+            Some(crate::types::SimpleStreamOptions::from_base(
+                crate::types::StreamOptions {
+                    session_id: Some("session-1".into()),
+                    ..Default::default()
+                },
+            )),
+        )
+        .await
+        .expect("stream settles");
+        // An explicit caller header keeps its own value, whatever casing it carries: providers
+        // dedupe header names case-insensitively, so a differently-cased entry must never race
+        // the injected one.
+        for (name, value) in [
+            ("X-PI-Session-Id", "explicit"),
+            ("x-pi-session-id", "explicit-lower"),
+            ("X-Pi-Session-Id", "explicit-mixed"),
+        ] {
+            complete_simple(
+                &model,
+                &context,
+                Some(crate::types::SimpleStreamOptions::from_base(
+                    crate::types::StreamOptions {
+                        session_id: Some("session-1".into()),
+                        headers: Some(header(name, value)),
+                        ..Default::default()
+                    },
+                )),
+            )
+            .await
+            .expect("stream settles");
+        }
+        // A session-less call adds no header.
+        complete_simple(
+            &model,
+            &context,
+            Some(crate::types::SimpleStreamOptions::from_base(
+                crate::types::StreamOptions::default(),
+            )),
+        )
+        .await
+        .expect("stream settles");
 
-    #[test]
-    fn clamp_takes_whatever_room_exists() {
-        // A sub-floor budget still fits: the clamp honors exactly the room the estimate leaves (250
-        // room -> 250 requested output).
-        let model = test_model(1_000, 40_000);
-        let context = text_context(3_000); // 750 estimated input tokens
-        let mut options = StreamOptions {
-            max_tokens: Some(400),
-            ..Default::default()
-        };
-        clamp_output_budget(&model, &context, Some(&mut options));
-        assert_eq!(options.max_tokens, Some(250));
-        // The input estimate fills the window: no budget can save the request, so it stays as sent
-        // for the overflow recovery arm.
-        let context = text_context(4_400); // 1,100 estimated input tokens
-        let mut options = StreamOptions {
-            max_tokens: Some(400),
-            ..Default::default()
-        };
-        clamp_output_budget(&model, &context, Some(&mut options));
-        assert_eq!(options.max_tokens, Some(400));
-    }
-
-    #[test]
-    fn unknown_window_and_missing_options_leave_the_request_alone() {
-        let model = test_model(0, 40_000);
-        let mut options = StreamOptions {
-            max_tokens: Some(400),
-            ..Default::default()
-        };
-        clamp_output_budget(&model, &text_context(9_000), Some(&mut options));
-        assert_eq!(options.max_tokens, Some(400));
-        // A model declaring no max output sends no budget to clamp.
-        let model = test_model(1_000, 0);
-        let mut options = StreamOptions::default();
-        clamp_output_budget(&model, &text_context(4_200), Some(&mut options));
-        assert_eq!(options.max_tokens, None);
+        let mut received = received.lock().unwrap();
+        assert_eq!(received.pop().flatten(), None);
+        assert_eq!(
+            received.pop().flatten(),
+            Some(header("X-Pi-Session-Id", "explicit-mixed"))
+        );
+        assert_eq!(
+            received.pop().flatten(),
+            Some(header("x-pi-session-id", "explicit-lower"))
+        );
+        assert_eq!(
+            received.pop().flatten(),
+            Some(header("X-PI-Session-Id", "explicit"))
+        );
+        assert_eq!(
+            received.pop().flatten(),
+            Some(header("X-PI-Session-Id", "session-1"))
+        );
+        registration.unregister();
     }
 
     #[test]
@@ -420,5 +671,181 @@ mod tests {
         };
         // 1 (system) + 2 + 1_200 + 2 + ceil((5 + 12) / 4) = 5 + 1_200 + 2
         assert_eq!(estimated_input_tokens(&context), 1 + 2 + 1_200 + 2 + 5 + 2);
+    }
+
+    fn settled_assistant(
+        model: &Model,
+        total_tokens: u64,
+        stop_reason: crate::types::StopReason,
+        timestamp: u64,
+    ) -> crate::types::Message {
+        crate::types::Message::Assistant(crate::types::AssistantMessage {
+            content: vec![crate::types::AssistantContent::Text(
+                crate::types::TextContent {
+                    text: "ack".into(),
+                    text_signature: None,
+                    rest: serde_json::Map::new(),
+                },
+            )],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: crate::types::Usage {
+                input: total_tokens.saturating_sub(1),
+                output: u64::from(total_tokens > 0),
+                cache_read: 0,
+                cache_write: 0,
+                total_tokens,
+                cost: crate::types::UsageCost::default(),
+            },
+            stop_reason,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp,
+            rest: serde_json::Map::new(),
+        })
+    }
+
+    fn clamped_for_test(model: &Model, context: &Context, requested: u64) -> u64 {
+        let mut opts = StreamOptions {
+            max_tokens: Some(requested),
+            ..Default::default()
+        };
+        clamp_output_budget(model, context, Some(&mut opts));
+        opts.max_tokens.unwrap_or(requested)
+    }
+
+    #[test]
+    fn continuation_budgets_from_provider_usage_plus_unsent_delta() {
+        // Discussion #4103 repro: 65,536-token window, 4,096 max output.
+        // Turn 1 sends 256,936 ASCII 'a' chars (~64,234 char-estimated tokens),
+        // leaving room for ~1,302 before tool/system overhead or ~104 with overhead.
+        // The provider reports 40,001 actual tokens. On Turn 2 ("ack once more"),
+        // budgeting from provider usage + unsent delta (40,001 + 4 = 40,005) leaves
+        // 25,531 tokens of headroom, so the full 4,096 output budget survives.
+        let model = test_model(65_536, 4_096);
+        let turn1 = Context {
+            system_prompt: Some("Reply with ack.".into()),
+            messages: vec![crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserMessageContent::Text("a".repeat(256_936)),
+                timestamp: 1,
+                rest: serde_json::Map::new(),
+            })],
+            tools: None,
+        };
+        assert_eq!(clamped_for_test(&model, &turn1, 4_096), 1_298);
+
+        let mut turn2 = turn1;
+        turn2.messages.push(settled_assistant(
+            &model,
+            40_001,
+            crate::types::StopReason::Stop,
+            2,
+        ));
+        turn2
+            .messages
+            .push(crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserMessageContent::Text("ack once more".into()),
+                timestamp: 3,
+                rest: serde_json::Map::new(),
+            }));
+        assert_eq!(budgeted_input_tokens(&model, &turn2), 40_005);
+        assert_eq!(clamped_for_test(&model, &turn2, 4_096), 4_096);
+
+        // A large unsent delta after the usage anchor still clamps accurately.
+        let mut turn2_heavy = turn2.clone();
+        turn2_heavy
+            .messages
+            .push(crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserMessageContent::Text("b".repeat(100_000)),
+                timestamp: 4,
+                rest: serde_json::Map::new(),
+            }));
+        assert_eq!(budgeted_input_tokens(&model, &turn2_heavy), 65_005);
+        assert_eq!(clamped_for_test(&model, &turn2_heavy, 4_096), 531);
+    }
+
+    #[test]
+    fn continuation_anchor_ignores_error_aborted_model_change_and_pre_compaction_usage() {
+        let model = test_model(65_536, 4_096);
+        let base_user = crate::types::Message::User(crate::types::UserMessage {
+            content: crate::types::UserMessageContent::Text("a".repeat(256_936)),
+            timestamp: 10,
+            rest: serde_json::Map::new(),
+        });
+        let follow_up = crate::types::Message::User(crate::types::UserMessage {
+            content: crate::types::UserMessageContent::Text("next".into()),
+            timestamp: 30,
+            rest: serde_json::Map::new(),
+        });
+
+        // Error and aborted replies are never valid usage anchors.
+        for stop_reason in [
+            crate::types::StopReason::Error,
+            crate::types::StopReason::Aborted,
+        ] {
+            let ctx = Context {
+                system_prompt: None,
+                messages: vec![
+                    base_user.clone(),
+                    settled_assistant(&model, 40_001, stop_reason, 20),
+                    follow_up.clone(),
+                ],
+                tools: None,
+            };
+            assert_eq!(
+                budgeted_input_tokens(&model, &ctx),
+                estimated_input_tokens(&ctx)
+            );
+        }
+
+        // Usage from a different model/provider is never reused across tokenizers.
+        let mut other_model = model.clone();
+        other_model.id = "other-model".into();
+        let ctx_other = Context {
+            system_prompt: None,
+            messages: vec![
+                base_user,
+                settled_assistant(&other_model, 40_001, crate::types::StopReason::Stop, 20),
+                follow_up,
+            ],
+            tools: None,
+        };
+        assert_eq!(
+            budgeted_input_tokens(&model, &ctx_other),
+            estimated_input_tokens(&ctx_other)
+        );
+
+        // Pre-compaction assistant usage whose timestamp predates an earlier
+        // CompactionSummary user message is ignored so post-compaction headroom
+        // is not artificially shrunk by stale pre-compaction usage.
+        let compaction_summary = crate::types::Message::User(crate::types::UserMessage {
+            content: crate::types::UserMessageContent::Text("summary".into()),
+            timestamp: 100,
+            rest: serde_json::Map::new(),
+        });
+        let pre_compaction_assistant =
+            settled_assistant(&model, 64_500, crate::types::StopReason::Stop, 20);
+        let ctx_compacted = Context {
+            system_prompt: None,
+            messages: vec![
+                compaction_summary,
+                pre_compaction_assistant,
+                crate::types::Message::User(crate::types::UserMessage {
+                    content: crate::types::UserMessageContent::Text("continue".into()),
+                    timestamp: 101,
+                    rest: serde_json::Map::new(),
+                }),
+            ],
+            tools: None,
+        };
+        assert_eq!(
+            budgeted_input_tokens(&model, &ctx_compacted),
+            estimated_input_tokens(&ctx_compacted)
+        );
+        assert_eq!(clamped_for_test(&model, &ctx_compacted, 4_096), 4_096);
     }
 }

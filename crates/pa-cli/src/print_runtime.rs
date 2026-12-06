@@ -8,10 +8,12 @@ use pa_core::session::discovery::{
     find_most_recent_session_for_cwd, resolve_session_path, ResolvedSession, SessionSelectorError,
 };
 use pa_types::ai::Model;
+use tokio::sync::Notify;
 
 use crate::headless_autonomous::{autonomous_runtime_config, HeadlessAutonomous};
 use crate::mode::{AppMode, MissingSubsystem, RunOptions};
 use pa_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
+use pa_core::session_engine::goal_continuation::{ContinuationTrigger, GoalContinuationDecision};
 use pa_core::session_engine::provider_adapter::{
     json_round_trip, map_thinking_level, stream_once, switchable_stream_fn, ProviderTarget,
 };
@@ -65,6 +67,13 @@ impl crate::mode::Runtime for PrintRuntime {
                     Ok(1)
                 }
             },
+            AppMode::A2a => match run_a2a_mode(options) {
+                Ok(code) => Ok(code),
+                Err(error) => {
+                    eprintln!("Error: {error:#}");
+                    Ok(1)
+                }
+            },
             AppMode::Rpc => match run_rpc_mode(options) {
                 Ok(code) => Ok(code),
                 Err(error) => {
@@ -103,7 +112,7 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
         .await
         .map_err(|error| format!("{error:#}"))?;
-    let (actual_cwd, create) = daemon_acp_create(options)?;
+    let (actual_cwd, create) = headless_daemon_create(options)?;
     pa_daemon::acp::daemon::run_daemon_attached_acp_mode(pa_daemon::acp::daemon::DaemonAcpOptions {
         socket_path,
         actual_cwd,
@@ -114,24 +123,109 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     .map_err(|error| format!("{error:#}"))
 }
 
-/// The ACP daemon session's create (TS main.ts `defaultSessionConfig` +
-/// the startup create): the session the flags select, client-owned only
-/// for `--no-session`, plus the session's cwd. The worker opens and
-/// leases the selected file itself.
-fn daemon_acp_create(
+/// The `--mode a2a` server: resolve the bearer token, ensure a supervisor
+/// is listening, and serve until a signal or the daemon goes away.
+fn run_a2a_mode(options: &RunOptions) -> Result<i32, String> {
+    if options.session.fork.is_some()
+        || options.session.resume.is_some()
+        || options.session.resume_bare
+        || options.session.continue_recent
+    {
+        return Err(
+            "--mode a2a gives every conversation its own session; --fork, --resume, and --continue do not apply"
+                .to_string(),
+        );
+    }
+    // The token leaves the environment before the runtime starts threads:
+    // the supervisor spawn and every worker's launch env read it.
+    let configured = std::env::var(crate::config::ENV_A2A_TOKEN)
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty());
+    std::env::remove_var(crate::config::ENV_A2A_TOKEN);
+    // A single token is one implicit client.
+    let single = |token: String| std::collections::BTreeMap::from([("default".to_string(), token)]);
+    let (clients, minted_token_dir) = match (&options.a2a.clients_file, configured) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "--a2a-clients and {} both name the A2A clients; set one",
+                crate::config::ENV_A2A_TOKEN
+            ))
+        }
+        (Some(path), None) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("reading --a2a-clients {path}: {error}"))?;
+            let clients = serde_json::from_str(&text).map_err(|error| {
+                format!(
+                    "--a2a-clients {path} must be a JSON object of client name to token: {error}"
+                )
+            })?;
+            (clients, None)
+        }
+        (None, Some(token)) => (single(token), None),
+        (None, None) => (
+            single(format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            )),
+            Some(options.config.agent_dir.clone()),
+        ),
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    rt.block_on(async {
+        crate::telemetry_notice::print_if_due(&options.config);
+        let socket_path =
+            crate::config::resolve_daemon_socket_path(options.daemon_socket.as_deref());
+        crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let (_, create) = headless_daemon_create(options)?;
+        pa_daemon::a2a::run_daemon_attached_a2a_mode(pa_daemon::a2a::A2aOptions {
+            socket_path,
+            bind_host: options
+                .a2a
+                .host
+                .clone()
+                .unwrap_or_else(|| "127.0.0.1".to_string()),
+            bind_port: options.a2a.port.unwrap_or(7800),
+            clients,
+            minted_token_dir,
+            max_contexts: options.a2a.max_contexts.unwrap_or(64),
+            public_url: options.a2a.public_url.clone(),
+            product_version: crate::config::version().to_string(),
+            create,
+        })
+        .await
+        .map_err(|error| format!("{error:#}"))
+    })
+}
+
+/// The headless daemon session's create for ACP and print (TS main.ts
+/// `defaultSessionConfig` and the startup create): the session the flags
+/// select, plus the session's cwd. The worker opens and leases the selected file
+/// itself. TS `isClientOwnedDaemonSession`: an ACP session is client-owned
+/// only for `--no-session`; a print session always is, so it ends with
+/// the run.
+pub(crate) fn headless_daemon_create(
     options: &RunOptions,
 ) -> Result<(std::path::PathBuf, pa_types::daemon::DaemonCommand), String> {
     use pa_types::daemon::DaemonSessionLifecycle;
     let config = &options.config;
     let session_dir = replacement_session_dir(options);
-    let (cwd, session_path, lifecycle) = if options.session.no_session {
-        (
-            config.cwd.clone(),
-            None,
-            DaemonSessionLifecycle::ClientOwned,
-        )
+    let resident = matches!(options.app_mode, AppMode::Acp | AppMode::A2a);
+    let lifecycle = if resident && !options.session.no_session {
+        DaemonSessionLifecycle::Resident
     } else {
-        let (cwd, session_path) = match select_headless_session(options)? {
+        DaemonSessionLifecycle::ClientOwned
+    };
+    let (cwd, session_path) = if options.session.no_session {
+        (config.cwd.clone(), None)
+    } else {
+        match select_headless_session(options)? {
             HeadlessSession::Fork(source) => {
                 let fork = pa_core::session::manager::SessionManager::fork_from(
                     &source,
@@ -148,22 +242,29 @@ fn daemon_acp_create(
                 Some(path),
             ),
             HeadlessSession::Fresh => (config.cwd.clone(), None),
-        };
-        (cwd, session_path, DaemonSessionLifecycle::Resident)
+        }
     };
     // The CLI session flags, under the TS `runtimeConfigFromArgs`
-    // names. `--api-key` stays off: the create config is persisted.
+    // names.
     let mut create_config = serde_json::json!({
         "cwd": cwd.display().to_string(),
         "sessionDir": session_dir.display().to_string(),
         // The telemetry execution mode (TS main.ts `executionMode: appMode`).
-        "executionMode": "acp",
+        "executionMode": options.app_mode.as_str(),
     });
     if let Some(provider) = &config.provider {
         create_config["provider"] = serde_json::json!(provider);
     }
     if let Some(model) = &config.model {
         create_config["model"] = serde_json::json!(model);
+    }
+    // ACP and A2A keep `--api-key` off their resident creates, whose config
+    // is persisted; the run-scoped print session carries it like the
+    // interactive create.
+    if !resident {
+        if let Some(api_key) = &config.api_key {
+            create_config["apiKey"] = serde_json::json!(api_key);
+        }
     }
     if let Some(thinking) = config.thinking {
         create_config["thinking"] = serde_json::json!(thinking.wire_name());
@@ -314,6 +415,7 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                 pa_daemon::rpc::session::RpcEngineRequest::Open {
                     session_path,
                     reuse_lease,
+                    ..
                 } => {
                     let session_dir = replacement_session_dir(&options);
                     let cwd = options.config.cwd.clone();
@@ -333,12 +435,18 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                     (manager, lease)
                 }
             };
+            let kernel_ready_gate = match &request {
+                pa_daemon::rpc::session::RpcEngineRequest::Open { ready_gate, .. } => {
+                    ready_gate.clone()
+                }
+                pa_daemon::rpc::session::RpcEngineRequest::New { .. } => None,
+            };
             let engine = build_engine(
                 &options,
                 faux_script_env()?.as_ref(),
                 Some(manager),
                 "rpc",
-                &HeadlessEmbedding::Rpc,
+                &HeadlessEmbedding::Rpc { kernel_ready_gate },
             )
             .await?;
             let mut handle = pa_daemon::rpc::session::RpcEngineHandle::from(engine);
@@ -363,12 +471,28 @@ impl From<HeadlessEngine> for pa_daemon::rpc::session::RpcEngineHandle {
             model: parts.model,
             api_key: parts.api_key,
             provider_target: parts.provider_target,
+            bash_wake: parts
+                .rpc_bash_wake
+                .expect("the RPC embedding builds its background-bash wake handle"),
             session_lease: None,
         }
     }
 }
 
 fn run_print_mode(options: &RunOptions) -> Result<i32, String> {
+    // TS main.ts `useDaemonClient`: with a daemon running, print drives a
+    // daemon session, so the daemon holds the session lease and family
+    // peers list and message it; without one, print stays daemonless. Two
+    // inputs the daemon create cannot carry keep the run daemonless:
+    // `--goal`, and the inline faux script of the in-process verification
+    // seam (the daemon seam takes a script file).
+    if options.config.initial_goal.is_none()
+        && std::env::var_os("PRIME_AGENT_FAUX_SCRIPT").is_none()
+    {
+        if let Some(exit_code) = crate::print_daemon::run_print_mode_via_daemon(options)? {
+            return Ok(exit_code);
+        }
+    }
     with_print_runtime(options, |options, lease| {
         Box::pin(print_mode_main(options, lease))
     })
@@ -492,7 +616,10 @@ pub(crate) enum HeadlessEmbedding {
         node: std::sync::Arc<crate::print_rlm::InlineSessionNode>,
     },
     Child(Box<ChildEngineOverrides>),
-    Rpc,
+    Rpc {
+        /// A same-path reopen's gate: the replaced kernel's final snapshot flush.
+        kernel_ready_gate: Option<pa_core::kernel::provisioner::KernelReadyGate>,
+    },
 }
 
 /// One spawned inline child's engine deltas: its model lane, the
@@ -503,6 +630,11 @@ pub(crate) struct ChildEngineOverrides {
     pub thinking: pa_types::ai::ModelThinkingLevel,
     pub semantic_parent_session_id: Option<String>,
     pub spawned_by_request_id: Option<String>,
+    /// The spawn carried a factory run tag.
+    pub factory_child: bool,
+    /// The factory state's output contract from the spawn's run tag: the
+    /// child's `rlm.factory.emit` checks against it.
+    pub factory_contract: Option<serde_json::Value>,
 }
 
 /// A child's model source: a real-provider child carries its resolved
@@ -510,6 +642,89 @@ pub(crate) struct ChildEngineOverrides {
 pub(crate) enum ChildLane {
     Real(Box<Model>),
     Faux(FauxChildQueue),
+}
+
+/// The per-embedding fields both headless builders (the real provider
+/// and the faux script) share: the inline host + agent-message handlers
+/// with the RLM depth, the background-bash wake both engine seams fire
+/// (the completion row's admission wake and the kernel's
+/// background-settle callback), and the late agent-message receipt sink
+/// print sessions record through.
+pub(crate) struct HeadlessEmbeddingFields {
+    pub(crate) rlm_subagent_host:
+        Option<Arc<dyn pa_core::session_engine::rlm_host::RlmSubagentHost>>,
+    pub(crate) extra_host_handlers: Option<pa_core::kernel::shared::HostRequestHandlers>,
+    pub(crate) rlm_depth: Option<u32>,
+    pub(crate) factory_child: bool,
+    pub(crate) factory_contract: Option<serde_json::Value>,
+    pub(crate) bash_wake: pa_core::session_engine::bash_notices::BashNoticeWake,
+    /// The RPC mode's wake handle, carried onto the engine handle so the
+    /// queue-pump listener parks on it; `None` outside the RPC embedding.
+    pub(crate) rpc_bash_wake: Option<Arc<Notify>>,
+    /// The late fire-and-forget `agent_message.send` receipt sink
+    /// (#10-print); `None` for the RPC embedding (no print node).
+    pub(crate) on_late_sent_agent_message: Option<pa_core::LateSentAgentMessageHandler>,
+    pub(crate) kernel_ready_gate: Option<pa_core::kernel::provisioner::KernelReadyGate>,
+}
+
+/// The embedding-owned fields for one headless engine build: print
+/// sessions wake on the inline node's activity (every quiescence park
+/// listens on it), the RPC mode on the built handle's notify.
+pub(crate) fn headless_embedding_fields(embedding: &HeadlessEmbedding) -> HeadlessEmbeddingFields {
+    let node = match embedding {
+        HeadlessEmbedding::Root { node } => Some(Arc::clone(node)),
+        HeadlessEmbedding::Child(overrides) => Some(Arc::clone(&overrides.node)),
+        HeadlessEmbedding::Rpc { .. } => None,
+    };
+    let (rlm_subagent_host, extra_host_handlers) = match &node {
+        Some(node) => {
+            let (host, handlers) = crate::print_rlm::inline_subagent_wiring(node);
+            (Some(host), Some(handlers))
+        }
+        None => (None, None),
+    };
+    let (bash_wake, rpc_bash_wake) = if let Some(node) = &node {
+        let node = Arc::clone(node);
+        (
+            Arc::new(move || node.activity.notify_waiters())
+                as pa_core::session_engine::bash_notices::BashNoticeWake,
+            None,
+        )
+    } else {
+        let notify = Arc::new(Notify::new());
+        let wake = {
+            let notify = Arc::clone(&notify);
+            Arc::new(move || notify.notify_waiters())
+                as pa_core::session_engine::bash_notices::BashNoticeWake
+        };
+        (wake, Some(notify))
+    };
+    let on_late_sent_agent_message = node
+        .as_ref()
+        .map(crate::print_rlm::late_sent_agent_message_sink);
+    HeadlessEmbeddingFields {
+        rlm_subagent_host,
+        extra_host_handlers,
+        rlm_depth: match embedding {
+            HeadlessEmbedding::Child(overrides) => Some(overrides.node.depth),
+            HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => None,
+        },
+        factory_child: matches!(
+            embedding,
+            HeadlessEmbedding::Child(overrides) if overrides.factory_child
+        ),
+        factory_contract: match embedding {
+            HeadlessEmbedding::Child(overrides) => overrides.factory_contract.clone(),
+            HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => None,
+        },
+        bash_wake,
+        rpc_bash_wake,
+        on_late_sent_agent_message,
+        kernel_ready_gate: match embedding {
+            HeadlessEmbedding::Rpc { kernel_ready_gate } => kernel_ready_gate.clone(),
+            HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Child(_) => None,
+        },
+    }
 }
 
 /// The assembled headless engine, so host transports can drive session-command
@@ -523,6 +738,9 @@ pub(crate) struct HeadlessEngine {
     /// re-registration; `set_model` swaps it without rebuilding the
     /// session).
     provider_target: ProviderTargetSlot,
+    /// The RPC mode's background-bash wake handle; `None` for the print
+    /// embeddings (their wake is the node's activity notify).
+    pub(crate) rpc_bash_wake: Option<Arc<Notify>>,
 }
 
 /// Transfer the opened lease to its mode before fallible engine assembly.
@@ -543,7 +761,9 @@ async fn build_headless_engine_parts(
         faux_script_env()?.as_ref(),
         session_manager,
         execution_mode,
-        &HeadlessEmbedding::Rpc,
+        &HeadlessEmbedding::Rpc {
+            kernel_ready_gate: None,
+        },
     )
     .await
 }
@@ -582,7 +802,6 @@ pub(crate) async fn build_headless_engine_with(
     let auth = pa_core::auth::AuthStorage::create(&config.agent_dir);
     let mut registry =
         pa_core::models::ModelRegistry::create(auth, config.agent_dir.join("models.json"));
-    registry.load_private_authorization_from_cache();
     let model = match embedding {
         HeadlessEmbedding::Child(overrides) => match &overrides.lane {
             ChildLane::Real(model) => (**model).clone(),
@@ -590,7 +809,7 @@ pub(crate) async fn build_headless_engine_with(
                 return Err("a scripted child builds through the faux builder".to_string());
             }
         },
-        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc => {
+        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => {
             // The opened session's active context joins the selection (TS
             // `createAgentSession`); `--no-session` selects from no session.
             let session = session_manager
@@ -648,7 +867,7 @@ pub(crate) async fn build_headless_engine_with(
     let telemetry = (!config.telemetry_disabled
         && matches!(
             embedding,
-            HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc
+            HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. }
         ))
     .then(|| {
         let settings = pa_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir);
@@ -688,18 +907,18 @@ pub(crate) async fn build_headless_engine_with(
     // ledger-less but the request ids still go on the wire.
     let session_manager = session_manager
         .unwrap_or_else(|| pa_core::session::manager::SessionManager::in_memory(&config.cwd));
-    let (rlm_subagent_host, extra_host_handlers) = match embedding {
-        HeadlessEmbedding::Rpc => (None, None),
-        HeadlessEmbedding::Root { node } => {
-            let (host, handlers) = crate::print_rlm::inline_subagent_wiring(node);
-            (Some(host), Some(handlers))
-        }
-        HeadlessEmbedding::Child(overrides) => {
-            let (host, handlers) = crate::print_rlm::inline_subagent_wiring(&overrides.node);
-            (Some(host), Some(handlers))
-        }
-    };
-    let (semantic_edges, rlm_depth, thinking_level) = match embedding {
+    let HeadlessEmbeddingFields {
+        rlm_subagent_host,
+        extra_host_handlers,
+        rlm_depth,
+        factory_child,
+        factory_contract,
+        bash_wake,
+        rpc_bash_wake,
+        on_late_sent_agent_message,
+        kernel_ready_gate,
+    } = headless_embedding_fields(embedding);
+    let (semantic_edges, thinking_level) = match embedding {
         HeadlessEmbedding::Child(overrides) => (
             Some(
                 pa_core::session_engine::semantic_edges::SemanticEdgeIdentity {
@@ -713,10 +932,9 @@ pub(crate) async fn build_headless_engine_with(
                     spawned_by_request_id: overrides.spawned_by_request_id.clone(),
                 },
             ),
-            Some(overrides.node.depth),
             Some(pa_core::session_engine::provider_adapter::map_thinking_level(overrides.thinking)),
         ),
-        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc => (
+        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => (
             Some(
                 pa_core::session_engine::semantic_edges::SemanticEdgeIdentity {
                     session_id: session_manager.get_session_id().to_string(),
@@ -728,13 +946,14 @@ pub(crate) async fn build_headless_engine_with(
                     spawned_by_request_id: None,
                 },
             ),
-            None,
             Some(resolve_thinking_level(config, &model)),
         ),
     };
     let engine = pa_core::session_engine::engine::create_session(
         pa_core::session_engine::engine::SessionEngineConfig {
-            on_late_sent_agent_message: None,
+            cell_wake: None,
+            on_background_cell: None,
+            on_late_sent_agent_message,
             cron_store: None,
             semantic_edges,
             telemetry,
@@ -749,8 +968,6 @@ pub(crate) async fn build_headless_engine_with(
             tools: builtin_tools(&config.cwd),
             custom_system_prompt: config.system_prompt.clone(),
             prompt_guidelines: config.append_system_prompt.clone(),
-            generic_mcp_servers: vec![],
-            allow_recursion: None,
             session_manager: Some(session_manager),
             extra_host_handlers,
             conversation_log_path: None,
@@ -766,16 +983,26 @@ pub(crate) async fn build_headless_engine_with(
                 .collect(),
             extra_builtin_skill_overrides: vec![],
             rlm_subagent_host,
-            rlm_usage_store: None,
+            usage_store: None,
+
+            inbox: None,
             progress_note_emit: None,
             rlm_depth,
+            factory_child,
+            factory_contract,
+            refine_child: false,
             daemonless: true,
             model_info: Some(model.clone()),
             // The kernel boots in the background at creation; a spawned
             // child boots lazily on first use.
             prewarm_ipython_kernel: (!matches!(embedding, HeadlessEmbedding::Child(_)))
                 .then_some(true),
-            on_background_work_settled: None,
+            kernel_ready_gate,
+            // The background-bash wake pair: the completion row's
+            // admission fires it, and the kernel's background settle does
+            // too, so the embedding's parked drive or pump re-checks.
+            bash_notice_wake: Some(Arc::clone(&bash_wake)),
+            on_background_work_settled: Some(bash_wake),
             queued_goal_context_purge: None,
             queued_steering_probe: None,
             should_stop_after_turn: None,
@@ -789,6 +1016,7 @@ pub(crate) async fn build_headless_engine_with(
         model,
         api_key: resolved.api_key,
         provider_target,
+        rpc_bash_wake,
     })
 }
 
@@ -880,7 +1108,6 @@ fn headless_image_model_router(
             let auth = pa_core::auth::AuthStorage::create(&decide_agent_dir);
             let mut registry =
                 pa_core::models::ModelRegistry::create(auth, decide_agent_dir.join("models.json"));
-            registry.load_private_authorization_from_cache();
             let available: Vec<pa_types::ai::Model> =
                 registry.get_available().into_iter().cloned().collect();
             // Route acceptance uses the same resolved-auth result the arm path
@@ -924,7 +1151,6 @@ fn headless_image_model_router(
                 let auth = pa_core::auth::AuthStorage::create(&agent_dir);
                 let mut registry =
                     pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
-                registry.load_private_authorization_from_cache();
                 let resolved_auth = registry
                     .get_api_key_and_headers(&resolved.model, resolved.model.headers.as_ref());
                 let target = pa_core::session_engine::provider_adapter::ProviderTarget {
@@ -1023,6 +1249,20 @@ async fn session_header_json(
     Some(serde_json::Value::Object(object).to_string())
 }
 
+/// [`pa_core::models::resolve_cli_model`] with its warning on stderr, so an
+/// inexact selection (a typo'd `--model`) never runs silently.
+pub(crate) fn resolve_cli_model_warning_to_stderr(
+    cli_provider: Option<&str>,
+    cli_model: &str,
+    all_models: &[Model],
+) -> pa_core::models::ResolveCliModelResult {
+    let resolved = pa_core::models::resolve_cli_model(cli_provider, cli_model, all_models);
+    if let Some(warning) = &resolved.warning {
+        eprintln!("Warning: {warning}");
+    }
+    resolved
+}
+
 async fn select_model(
     registry: &mut pa_core::models::ModelRegistry,
     config: &crate::mode::RuntimeConfig,
@@ -1033,7 +1273,7 @@ async fn select_model(
     if let Some(model_name) = config.model.as_deref() {
         let available: Vec<Model> = registry.get_available().into_iter().cloned().collect();
         let resolved =
-            pa_core::models::resolve_cli_model(config.provider.as_deref(), model_name, &available);
+            resolve_cli_model_warning_to_stderr(config.provider.as_deref(), model_name, &available);
         if let Some(error) = resolved.error {
             return Err(error);
         }
@@ -1091,9 +1331,15 @@ async fn select_model(
             flag_provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
         })
         .collect();
-    pa_core::models::find_preferred_default_model(&candidates)
-        .or_else(|| candidates.first())
-        .cloned()
+    let live_models: Vec<Model> = registry
+        .live_prime_inference_models()
+        .into_iter()
+        .filter(|model| {
+            flag_provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
+        })
+        .collect();
+    pa_core::models::find_preferred_default_model(&candidates, &live_models)
+        .or_else(|| pa_core::models::first_fallback_model(&candidates))
         .ok_or_else(|| match flag_provider {
             Some(provider) => format!("No available models for provider \"{provider}\". Check models.json and provider authentication."),
             None => "No authenticated models available. Configure a provider or select a model explicitly.".to_string(),
@@ -1288,39 +1534,10 @@ fn session_open_guard(
             })
             .map_err(|error| format!("Could not check active sessions: {error:#}"))?;
         if list.success {
-            let target = pa_daemon::lease::canonical_session_path(session_path);
-            for row in list
-                .data
-                .and_then(|data| data.get("sessions").cloned())
-                .and_then(|sessions| sessions.as_array().cloned())
-                .unwrap_or_default()
+            if let Some(refusal) =
+                crate::print_daemon::live_session_refusal(list.data.as_ref(), session_path)
             {
-                let Some(file) = row.get("sessionFile").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                if pa_daemon::lease::canonical_session_path(std::path::Path::new(file)) != target {
-                    continue;
-                }
-                let active_session_id = row
-                    .get("activeSessionId")
-                    .or_else(|| row.get("id"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                // The descriptive refusal (operator-directed): attach to the live session instead
-                // of reopening its file.
-                let message = match pa_tui::session_open_error::holder_from_roster(
-                    std::slice::from_ref(&row),
-                    &target,
-                ) {
-                    Some(holder) => {
-                        pa_tui::session_open_error::already_active_error(&holder, &target)
-                    }
-                    None => format!(
-                        "Session is already active in {active_session_id}: {}",
-                        target.display()
-                    ),
-                };
-                return Err(message);
+                return Err(refusal);
             }
         }
     }
@@ -1411,12 +1628,47 @@ fn builtin_tools(_cwd: &std::path::Path) -> Vec<Arc<dyn pa_agent::types::AgentTo
 
 /// Admit prompts, stream json events when requested, and decide the exit code
 /// from the headless terminal result plus the autonomous gate contract.
-async fn run_prompts_and_emit(
+pub(crate) async fn run_prompts_and_emit(
     engine: &std::sync::Arc<pa_core::session_engine::engine::SessionEngine>,
     model: &Model,
     api_key: Option<String>,
     options: &RunOptions,
     root_node: &std::sync::Arc<crate::print_rlm::InlineSessionNode>,
+) -> Result<i32, String> {
+    let mut boundary = crate::print_boundary::TurnBoundary::new(options.app_mode == AppMode::Json);
+    let exit = run_prompts(
+        engine,
+        model,
+        api_key.clone(),
+        options,
+        root_node,
+        &mut boundary,
+    )
+    .await;
+    // The disposal drain runs on every exit path, errors included: the
+    // session drops once this returns, which aborts refinement still planning
+    // (a `/refine` command's too) and loses a compact-trigger auto-refine no
+    // boundary consumed. A failed `/refine` fails the run once awaited.
+    boundary
+        .drain_compact_auto_refine_at_disposal(engine, model, api_key)
+        .await;
+    let exit_code = exit?;
+    Ok(if boundary.refine_command_failed() {
+        1
+    } else {
+        exit_code
+    })
+}
+
+/// The prompt loop, the quiescence drive, and the terminal selection behind
+/// [`run_prompts_and_emit`], which owns the disposal drain.
+async fn run_prompts(
+    engine: &std::sync::Arc<pa_core::session_engine::engine::SessionEngine>,
+    model: &Model,
+    api_key: Option<String>,
+    options: &RunOptions,
+    root_node: &std::sync::Arc<crate::print_rlm::InlineSessionNode>,
+    boundary: &mut crate::print_boundary::TurnBoundary,
 ) -> Result<i32, String> {
     let json_mode = options.app_mode == AppMode::Json;
     let mut unsubscribe: Option<pa_agent::agent::Subscription> = None;
@@ -1463,9 +1715,6 @@ async fn run_prompts_and_emit(
         &autonomous,
         Some(root_node),
     );
-    let global_harness_dir =
-        pa_core::refinement::get_global_harness_state_dir(&options.config.agent_dir);
-    let mut boundary = crate::print_boundary::TurnBoundary::new(json_mode);
     // The autonomous runtime state the session-command executor mutates —
     // `/autonomous` rewrites what the hook, accounting, and exit contract read.
     let autonomous_state = autonomous.state_handle();
@@ -1487,8 +1736,8 @@ async fn run_prompts_and_emit(
                 &goal,
                 model,
                 api_key.clone(),
-                global_harness_dir.clone(),
                 &autonomous_state,
+                boundary,
                 &command,
                 &images,
             )
@@ -1502,24 +1751,17 @@ async fn run_prompts_and_emit(
             if let Some(continuation) = execution.continuation_message {
                 goal.run_session_command_continuation(
                     engine,
-                    &mut boundary,
+                    boundary,
                     model,
                     api_key.clone(),
-                    global_harness_dir.clone(),
                     &continuation,
                 )
                 .await?;
             }
             // The same queue drain a settled turn gets: held continuations and armed steers run as
             // this prompt's follow-up turns.
-            goal.drive_boundary(
-                engine,
-                &mut boundary,
-                model,
-                api_key.clone(),
-                global_harness_dir.clone(),
-            )
-            .await?;
+            goal.drive_boundary(engine, boundary, model, api_key.clone())
+                .await?;
             continue;
         }
         boundary
@@ -1536,35 +1778,23 @@ async fn run_prompts_and_emit(
             .map_err(|error| format!("{error:#}"))?;
         engine.session.agent().wait_for_idle().await;
         boundary
-            .run_at_settled_turn(engine, model, api_key.clone(), global_harness_dir.clone())
+            .run_at_settled_turn(engine, model, api_key.clone())
             .await?;
-        goal.drive_boundary(
-            engine,
-            &mut boundary,
-            model,
-            api_key.clone(),
-            global_harness_dir.clone(),
-        )
-        .await?;
+        goal.drive_boundary(engine, boundary, model, api_key.clone())
+            .await?;
         // The autonomous arm runs only when the goal does not own the boundary (the goal arm takes
         // exclusive priority).
         if !engine.goal_owns_continuation_wakeup().await {
             // The held threshold continuation drains as this invocation's follow-up
             // turn; the stop surfaces only through the exit contract.
             autonomous
-                .drive_boundary(
-                    engine,
-                    &mut boundary,
-                    model,
-                    api_key.clone(),
-                    global_harness_dir.clone(),
-                )
+                .drive_boundary(engine, boundary, model, api_key.clone())
                 .await
                 .map_err(|error| format!("{error:#}"))?;
         }
     }
     // The rejected prompt wait: print the raw command error to stderr and
-    // exit 1 — no later prompts ran, and the disposal drain still runs.
+    // exit 1 — no later prompts ran.
     if let Some(error) = command_failure {
         eprintln!("{error}");
         goal_accounting.unsubscribe().await;
@@ -1572,9 +1802,6 @@ async fn run_prompts_and_emit(
         if let Some(subscription) = unsubscribe {
             subscription.unsubscribe().await;
         }
-        boundary
-            .drain_compact_auto_refine_at_disposal(engine, model, api_key, global_harness_dir)
-            .await;
         return Ok(1);
     }
     // The #2270 fix: print waits for RLM quiescence — every admitted
@@ -1590,36 +1817,36 @@ async fn run_prompts_and_emit(
         if crate::print_rlm::drive_to_quiescence(
             root_node,
             engine,
-            &mut boundary,
+            boundary,
             model,
             api_key.clone(),
-            global_harness_dir.clone(),
         )
         .await?
         {
             continue;
         }
-        if let Some(continuation) = engine.take_owed_goal_continuation().await {
-            goal.publish_goal_update(engine).await;
-            goal.run_queued_turn(
-                engine,
-                &mut boundary,
-                model,
-                api_key.clone(),
-                global_harness_dir.clone(),
-                &continuation,
-            )
-            .await?;
-            continue;
+        // Quiescence settled every descendant: only an owed continuation delivers.
+        match engine
+            .consult_goal_continuation(ContinuationTrigger::OwedRetry, false)
+            .await
+        {
+            GoalContinuationDecision::Minted {
+                message: continuation,
+                ..
+            } => {
+                goal.publish_goal_update(engine).await;
+                goal.run_queued_turn(engine, boundary, model, api_key.clone(), &continuation)
+                    .await?;
+                continue;
+            }
+            // A refused or failed mint can still move the goal (a failed persist fails it).
+            GoalContinuationDecision::NotMinted { .. } => goal.publish_goal_update(engine).await,
+            GoalContinuationDecision::NotOwned
+            | GoalContinuationDecision::NothingOwed
+            | GoalContinuationDecision::Owed => {}
         }
         if autonomous
-            .deliver_rlm_continuation(
-                engine,
-                &mut boundary,
-                model,
-                api_key.clone(),
-                global_harness_dir.clone(),
-            )
+            .deliver_rlm_continuation(engine, boundary, model, api_key.clone())
             .await?
         {
             continue;
@@ -1629,23 +1856,11 @@ async fn run_prompts_and_emit(
         // around — the leading quiescence pass then waits for whatever
         // they left behind.
         let mut boundary_ran = goal
-            .drive_boundary(
-                engine,
-                &mut boundary,
-                model,
-                api_key.clone(),
-                global_harness_dir.clone(),
-            )
+            .drive_boundary(engine, boundary, model, api_key.clone())
             .await?;
         if !engine.goal_owns_continuation_wakeup().await {
             boundary_ran |= autonomous
-                .drive_boundary(
-                    engine,
-                    &mut boundary,
-                    model,
-                    api_key.clone(),
-                    global_harness_dir.clone(),
-                )
+                .drive_boundary(engine, boundary, model, api_key.clone())
                 .await?;
         }
         if boundary_ran {
@@ -1658,52 +1873,77 @@ async fn run_prompts_and_emit(
     if let Some(subscription) = unsubscribe {
         subscription.unsubscribe().await;
     }
-    let state = engine.session.agent().state().await;
-    let messages: Vec<pa_types::session::AgentMessage> =
-        state.messages.iter().filter_map(json_round_trip).collect();
-    let result = pa_core::session_engine::headless::select_headless_terminal_result(&messages);
     // The print-mode exit contract: json mode never derives the exit code from the
-    // terminal selection — only the autonomous gates exit non-zero; text mode prints
-    // the primary message (error to stderr with exit 1, settled answer to stdout).
+    // terminal selection — only the autonomous gates exit non-zero.
     let mut exit_code = 0;
     if !json_mode {
-        let goal = engine.goal_state().await;
-        let cap_reason = pa_core::session_engine::goal_driver::CONTINUATION_NO_PROGRESS_CAP_REASON;
-        if goal.status == pa_types::goal::GoalStatus::Error
-            && goal.last_error.as_deref() == Some(cap_reason)
-            && goal.updated_at != goal_updated_at_start
-        {
-            eprintln!("{cap_reason}");
-            exit_code = 1;
-        }
-        if let Some(primary) = result.primary {
-            if let Some(stderr) = primary.stderr_text(&mut exit_code) {
-                eprintln!("{stderr}");
-            }
-            if exit_code == 0 {
-                if let Some(text) = primary.stdout_text() {
-                    println!("{text}");
-                }
-            }
-        }
-        for outcome in result.compaction_outcomes {
-            eprintln!("{}", outcome.content);
-            if outcome.outcome == "failed" {
-                exit_code = 1;
-            }
-        }
+        emit_goal_cap_result(
+            &engine.goal_state().await,
+            goal_updated_at_start,
+            &mut exit_code,
+        );
+        let state = engine.session.agent().state().await;
+        let messages: Vec<pa_types::session::AgentMessage> =
+            state.messages.iter().filter_map(json_round_trip).collect();
+        emit_text_terminal_result(&messages, &mut exit_code);
     }
     // The autonomous contract applies to both output modes.
     if let Some(stderr) = autonomous.exit_stderr().await {
         eprintln!("{stderr}");
         exit_code = 1;
     }
-    // The disposal order: the exit code first, then the teardown drains a
-    // compact-trigger auto-refine no later boundary consumed.
-    boundary
-        .drain_compact_auto_refine_at_disposal(engine, model, api_key, global_harness_dir)
-        .await;
     Ok(exit_code)
+}
+
+/// The text-mode goal outcome: a goal this run drove into the no-progress
+/// cap prints the cap reason to stderr and exits 1. A cap an earlier run
+/// left (`updated_at` unchanged since the run started) stays silent. Both
+/// print paths apply it before the terminal result.
+pub(crate) fn emit_goal_cap_result(
+    goal: &pa_types::goal::GoalState,
+    goal_updated_at_start: Option<u64>,
+    exit_code: &mut i32,
+) {
+    let cap_reason = pa_core::session_engine::goal_driver::CONTINUATION_NO_PROGRESS_CAP_REASON;
+    if goal.status == pa_types::goal::GoalStatus::Error
+        && goal.last_error.as_deref() == Some(cap_reason)
+        && goal.updated_at != goal_updated_at_start
+    {
+        eprintln!("{cap_reason}");
+        *exit_code = 1;
+    }
+}
+
+/// The text-mode report of a failed refinement; json mode streams the
+/// `refine_failed` event instead. Both print paths print it.
+pub(crate) fn emit_refinement_failure(error: &str) {
+    eprintln!("pa-cli: refinement failed: {error}");
+}
+
+/// The text-mode terminal output: the selected primary message (an error to
+/// stderr with exit 1, the settled answer to stdout) and the compaction
+/// outcomes after it. Both print paths read the session's messages into it.
+pub(crate) fn emit_text_terminal_result(
+    messages: &[pa_types::session::AgentMessage],
+    exit_code: &mut i32,
+) {
+    let result = pa_core::session_engine::headless::select_headless_terminal_result(messages);
+    if let Some(primary) = result.primary {
+        if let Some(stderr) = primary.stderr_text(exit_code) {
+            eprintln!("{stderr}");
+        }
+        if *exit_code == 0 {
+            if let Some(text) = primary.stdout_text() {
+                println!("{text}");
+            }
+        }
+    }
+    for outcome in result.compaction_outcomes {
+        eprintln!("{}", outcome.content);
+        if outcome.outcome == "failed" {
+            *exit_code = 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1826,6 +2066,7 @@ mod tests {
                 max_tokens: 8192,
                 max_tokens_explicit: false,
                 featured: None,
+                serving: None,
                 headers: None,
                 compat: None,
             }

@@ -144,7 +144,7 @@ pub fn run(options: &UpdateOptions) -> i32 {
     // not use.
     let channel = requested_installer_channel(options.channel);
     println!(
-        "Updating to the latest Rust build — fetching the installer from {}:",
+        "Updating to the latest version — fetching the installer from {}:",
         installer::installer_script_url(Some(channel))
     );
     match runtime.block_on(installer::run_installer(
@@ -273,13 +273,20 @@ async fn run_check(flag: Option<UpdateChannel>) -> i32 {
         std::time::Duration::from_secs(10),
     )
     .await;
-    let Ok(Some(latest)) = latest else {
-        eprintln!(
-            "Error: could not read the {} release manifest at {base}/{}",
-            channel.wire_name(),
-            channel.manifest_path()
-        );
-        return 1;
+    let latest = match latest {
+        Ok(Some(latest)) => latest,
+        Ok(None) => {
+            eprintln!(
+                "Error: could not read the {} release manifest at {base}/{}",
+                channel.wire_name(),
+                channel.manifest_path()
+            );
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            return 1;
+        }
     };
     println!(
         "Latest:   {} ({base}/{})",

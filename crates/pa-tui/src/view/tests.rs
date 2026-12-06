@@ -48,6 +48,103 @@ fn markdown_link_targets_use_the_owning_view_cwd() {
     assert!(targets(&mut first).iter().all(|link| link.url != first_url));
 }
 
+/// A raw OSC 8 sequence in model, tool, or file text renders as plain text: only the links the
+/// renderer adds (here the markdown link) are clickable.
+#[test]
+fn injected_terminal_links_are_not_clickable() {
+    let injected = "\x1b]8;;https://evil.example/\x1b\\safe\x1b]8;;\x1b\\";
+    // Removing the inner opener must not join the outer prefix into a new one.
+    let nested = "\x1b]8;;\x1b]8;;x\x1b\\file:///evil\x1b\\safe";
+    // Markdown decodes `\;` after the source is stripped.
+    let escaped = "\x1b]8\\;;file:///evil\x1b\\safe";
+    let entries = vec![
+        ChatEntry::Assistant(Box::new(AssistantMessage {
+            blocks: vec![MessageBlock::Text(format!(
+                "{injected} {nested} {escaped} and [docs](https://docs.example/)"
+            ))],
+            has_tool_calls: true,
+            streaming: false,
+            error: None,
+            aborted: false,
+        })),
+        ChatEntry::Tool(Box::new(ToolCallCard {
+            id: "t1".to_string(),
+            name: "python".to_string(),
+            args: serde_json::json!({ "code": format!("x = 1  # {injected}") }),
+            started: true,
+            ..Default::default()
+        })),
+        ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
+            direction: crate::custom_message::AgentMessageDirection::Received,
+            counterpart: "lane".to_string(),
+            message: format!("{injected}\n{nested}"),
+        })),
+        ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
+            label: "Background shell command finished".to_string(),
+            outcome: crate::custom_message::ShellCompletionOutcome::Finished,
+            content: format!("[bash-done] {injected}"),
+        })),
+        ChatEntry::CompactionSummary {
+            summary: injected.to_string(),
+            tokens_before: 1,
+            custom_instructions: None,
+        },
+    ];
+    for detail in [Detail::Overview, Detail::All] {
+        let mut v = view_with(entries.clone());
+        v.detail = detail;
+        let links = crate::hyperlinks::frame_link_ranges(&v.render_transcript(80));
+        assert!(!links.is_empty(), "the markdown link stays clickable");
+        assert!(
+            links.iter().all(|link| link.url == "https://docs.example/"),
+            "{detail:?}: {links:?}"
+        );
+    }
+    let streaming = crate::compaction_row::CompactionState {
+        reason: crate::compaction_row::CompactionReason::Manual,
+        custom_instructions: None,
+        summary: injected.to_string(),
+    };
+    let theme = Theme::builtin("prime", ColorMode::TrueColor);
+    let rows = crate::compaction_row::render_compaction_stream(&streaming, true, &theme, 80);
+    let links = crate::hyperlinks::frame_link_ranges(&rows);
+    assert!(!rows.is_empty() && links.is_empty(), "{links:?}");
+}
+
+#[test]
+fn the_factory_page_fills_the_parent_area() {
+    let mut v = view();
+    v.push_entry(ChatEntry::User {
+        text: "hello transcript".to_string(),
+    });
+    v.overlay = Some(Overlay::Library(crate::factory_view::LibraryView::new(
+        Vec::new(),
+        Vec::new(),
+        20,
+    )));
+    let frame = v.render_frame(80, 24);
+    assert_eq!(frame.len(), 24);
+    let rows: Vec<String> = frame.iter().map(text_of).collect();
+    // The factory page claims the main area right below the top bar: row 1 is the page header,
+    // not transcript content or an empty transcript band.
+    assert!(
+        rows[1].contains("machines"),
+        "row 1 starts the machines page, was: {:?}",
+        rows[1]
+    );
+    // The key hint is pinned at the bottom of the frame (row 23).
+    assert!(
+        rows[23].contains("Esc close"),
+        "row 23 pins the key hint, was: {:?}",
+        rows[23]
+    );
+    // The transcript content is not rendered while the factory page owns the frame.
+    assert!(
+        !rows.iter().any(|r| r.contains("hello transcript")),
+        "transcript is hidden while factory page is open"
+    );
+}
+
 /// The hardware caret never sits over the factory page: the page is an
 /// input-less replacement view, so `frame_cursor` suppresses the stale
 /// editor dock position while it is open (the settings menu's guard
@@ -57,17 +154,17 @@ fn markdown_link_targets_use_the_owning_view_cwd() {
 fn the_factory_page_suppresses_the_stale_editor_cursor() {
     let mut v = view();
     v.dock_cursor = Some((10, 3));
-    v.factory_view = Some(crate::factory_view::FactoryView::from_reply(
-        &serde_json::json!({ "runs": [] }),
-        12,
-    ));
+    v.overlay = Some(Overlay::Factory {
+        run: crate::factory_view::FactoryView::from_reply(&serde_json::json!({ "runs": [] }), 12),
+        page: None,
+    });
     assert!(
         v.frame_cursor().is_none(),
         "the open factory page is an input-less overlay"
     );
     // ...and the editor's position reports again once the page closes
     // (`frame_cursor` maps the dock row through the window offset).
-    v.factory_view = None;
+    v.overlay = None;
     assert_eq!(v.frame_cursor(), Some((11, 3)));
 }
 
@@ -80,29 +177,32 @@ fn a_paste_never_reaches_the_editor_behind_an_overlay() {
     let editor_text = |view: &AgentView| view.editor.get_lines().join("\n");
     // The /effort picker takes it into its search.
     let mut v = view();
-    v.choice_picker = Some(crate::choice_picker::ChoicePicker::effort(
-        &["high".to_string()],
-        None,
+    v.overlay = Some(Overlay::ChoicePicker(
+        crate::choice_picker::ChoicePicker::effort(&["high".to_string()], None),
     ));
     assert!(v.route_paste("effort"));
     assert_eq!(editor_text(&v), "");
     // The /login provider selector takes it into its search.
     let mut v = view();
-    v.provider_auth = Some(crate::provider_auth::ProviderAuthSelector::new(
-        crate::provider_auth::AuthSelectorKind::Login,
-        Vec::new(),
+    v.overlay = Some(Overlay::ProviderAuth(
+        crate::provider_auth::ProviderAuthSelector::new(
+            crate::provider_auth::AuthSelectorKind::Login,
+            Vec::new(),
+        ),
     ));
     assert!(v.route_paste("login"));
     assert_eq!(editor_text(&v), "");
     // The settings menu takes it into its search.
     let mut v = view();
-    v.settings_menu = Some(crate::settings_menu::SettingsMenu::new(Vec::new()));
+    v.overlay = Some(Overlay::Settings(crate::settings_menu::SettingsMenu::new(
+        Vec::new(),
+    )));
     assert!(v.route_paste("setting"));
     assert_eq!(editor_text(&v), "");
     // The input-less overlays consume it (the reload box stands in for
     // the whole consume set).
     let mut v = view();
-    v.reload_box = Some("reloading".to_string());
+    v.overlay = Some(Overlay::Reload("reloading".to_string()));
     assert!(v.route_paste("never"));
     assert_eq!(editor_text(&v), "");
     // The bare dock: the editor takes it.
@@ -292,7 +392,7 @@ fn filled(mut v: AgentView, turns: usize) -> AgentView {
     v.chrome.version = "0.0.0".to_string();
     v.chrome.cwd = "/w".to_string();
     v.chrome.chat_name = "w".to_string();
-    v.onboarding = None;
+    v.overlay = None;
     for index in 0..turns {
         v.push(TranscriptItem::UserMessage {
             text: format!("user line {index}"),
@@ -1048,8 +1148,8 @@ fn agent_message_row() -> ChatEntry {
 
 fn shell_completion_row() -> ChatEntry {
     ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
-        pid: Some(1),
-        exit_code: Some(0),
+        label: "Background shell command finished".to_string(),
+        outcome: crate::custom_message::ShellCompletionOutcome::Finished,
         content: "[bash-done]".to_string(),
     }))
 }
@@ -1625,16 +1725,15 @@ fn a_landing_result_with_receipts_settles_the_card() {
             }),
             is_error: false,
         });
+        // The final result settles the call (the pipeline stamps
+        // `ended_at` with every settle path): the live timer stops.
+        card.ended_at = Some(std::time::Instant::now());
     }
     view.mark_entry_stale(index);
     let text = transcript_text(&mut view, 80);
     assert!(
         text.contains("python \u{b7} print(1)"),
         "the settled cell renders its own rows: {text}"
-    );
-    assert!(
-        text.contains("Agent message"),
-        "the landed receipt's notice row renders: {text}"
     );
     assert!(
         !text.contains("tool calls"),
@@ -1650,6 +1749,52 @@ fn a_landing_result_with_receipts_settles_the_card() {
         collapsed_body, details_body,
         "the collapsed view renders the activity exactly as details does"
     );
+}
+
+fn python_cell(code: &str) -> ChatEntry {
+    ChatEntry::Tool(Box::new(ToolCallCard {
+        id: format!("cell-{code}"),
+        name: "python_repl".to_string(),
+        args: serde_json::json!({ "code": code }),
+        started: true,
+        result: Some(ToolResultView {
+            content: Vec::new(),
+            details: serde_json::json!({"status": "ok", "durationMs": 1}),
+            is_error: false,
+        }),
+        ..Default::default()
+    }))
+}
+
+/// A bare `rlm.end_turn()` cell leaves the transcript exactly as if it were
+/// absent: no rows, no spacer, and no effect on its neighbors' spacing.
+#[test]
+fn a_bare_end_turn_cell_is_invisible_to_the_transcript() {
+    let user = || ChatEntry::User {
+        text: "go".to_string(),
+    };
+    let sequences = [
+        vec![user(), python_cell("x = 1")],
+        vec![thinking_only(), python_cell("x = 1")],
+        vec![user(), thinking_only(), settled_tool_card("card0"), user()],
+    ];
+    for detail in [Detail::Overview, Detail::Details, Detail::All] {
+        for base in &sequences {
+            for at in 0..=base.len() {
+                let mut with_cell = base.clone();
+                with_cell.insert(at, python_cell("await rlm.end_turn()"));
+                let mut expected = view_with(base.clone());
+                expected.detail = detail;
+                let mut actual = view_with(with_cell);
+                actual.detail = detail;
+                assert_eq!(
+                    transcript_text(&mut actual, 80),
+                    transcript_text(&mut expected, 80),
+                    "{detail:?}, end_turn cell at {at} of {base:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

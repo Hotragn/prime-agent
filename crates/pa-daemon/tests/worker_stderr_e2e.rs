@@ -4,6 +4,9 @@
 //! a `TMPDIR` pointing at a plain file - the real bind path failing).
 #![cfg(unix)]
 
+#[path = "support/daemon_socket.rs"]
+mod daemon_socket;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -55,14 +58,8 @@ impl DaemonBuilder {
     #[allow(clippy::zombie_processes)]
     fn spawn(mut self, socket: &Path) -> Daemon {
         let child = self.command.spawn().expect("spawn pa-daemon supervisor");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if socket.exists() {
-                return Daemon { child };
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("supervisor socket never appeared");
+        daemon_socket::wait_until_listening(socket, Duration::from_secs(10));
+        Daemon { child }
     }
 }
 
@@ -232,7 +229,9 @@ fn worker_stderr_lands_in_the_per_worker_log_and_prunes_retention() {
 
 #[test]
 fn never_ready_worker_failure_carries_the_captured_stderr_tail() {
-    let dir = tempfile::TempDir::new().expect("temp dir");
+    // Under /tmp: a TMPDIR too long for a socket path (macOS's default) makes
+    // the socket dir fall back to the real /tmp/prime-agent-<uid>, which exists.
+    let dir = tempfile::TempDir::new_in("/tmp").expect("temp dir");
     let socket = dir.path().join("daemon.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");

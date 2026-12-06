@@ -4,11 +4,12 @@
 use super::{
     attach_capabilities, attach_data_from_response, create_session, last_assistant_text_of, mpsc,
     reconstruct, resume_hint_from_stats, ActivityUpdates, AgentView, BTreeMap, ChatEntry,
-    CompactionAbortNote, Context, DaemonClient, DaemonCommand, DockFold, Duration, GoalView,
-    HashSet, InteractiveOptions, LoaderTokenTracker, Map, ModelCatalogUpdate, PromptOrder,
-    PromptSubmitNote, ReattachOutcome, RebuildKind, RecoveryKind, ReloadNote, Result, ResyncBash,
-    SessionSelection, SessionUi, ShareNote, TranscriptBackfillNote, UpdateNote, Value,
-    EXIT_DETACH_TIMEOUT_MS, EXIT_STATS_TIMEOUT_MS, UI_REQUEST_TIMEOUT_MS,
+    CompactionAbortNote, CompactionReason, CompactionState, Context, DaemonClient, DaemonCommand,
+    DockFold, Duration, GoalView, HashSet, InteractiveOptions, LoaderTokenTracker, Map,
+    ModelCatalogUpdate, Overlay, PromptOrder, PromptSubmitNote, ReattachOutcome, RebuildKind,
+    RecoveryKind, ReloadNote, Result, ResyncBash, SessionSelection, SessionUi, ShareNote,
+    TranscriptPageNote, UpdateNote, Value, EXIT_DETACH_TIMEOUT_MS, EXIT_STATS_TIMEOUT_MS,
+    UI_REQUEST_TIMEOUT_MS,
 };
 
 impl SessionUi {
@@ -27,7 +28,7 @@ impl SessionUi {
         catalog_updates: mpsc::UnboundedSender<ModelCatalogUpdate>,
         auth_panel_notes: mpsc::UnboundedSender<crate::auth_panel::AuthPanelRequest>,
         activity_updates: ActivityUpdates,
-        backfill_notes: mpsc::UnboundedSender<TranscriptBackfillNote>,
+        page_notes: mpsc::UnboundedSender<TranscriptPageNote>,
     ) -> Result<SessionUi> {
         let active_session_id = match &options.session {
             SessionSelection::New => create_session(&client, options, None).await?,
@@ -66,7 +67,6 @@ impl SessionUi {
             session_dir: options.session_dir.clone(),
             script_path: options.script_path.clone(),
             model_selection: options.model_selection.clone(),
-            models: options.models.clone(),
             model_catalog: options.model_catalog.clone(),
             model_configured_providers: options.model_configured_providers.clone(),
             model_recent_models: options.model_recent_models.clone(),
@@ -82,6 +82,7 @@ impl SessionUi {
             show_images: options.show_images,
             fullscreen_mouse: options.fullscreen_mouse,
             service_tier: None,
+            pending_model_fallback_message: None,
             speed_display_enabled: false,
             speed_stats: None,
             client_settings: options.client_settings.clone(),
@@ -110,6 +111,10 @@ impl SessionUi {
             context: None,
             list_rows: Vec::new(),
             turn_active: false,
+            run_open: false,
+            run_outcome: crate::program_status::Status::Done,
+            outcome_after_compaction: None,
+            settled: None,
             turn_ends_seen: 0,
             last_prompt_turn_end: 0,
             steering_mode: "all".to_string(),
@@ -120,7 +125,6 @@ impl SessionUi {
             aborted_tools: HashSet::default(),
             last_assistant_text: None,
             osc_sink: crate::clipboard::OscSink::Stdout,
-            pending_confirm: None,
             traces: options.traces.clone(),
             provider_auth: options.provider_auth.clone(),
             pending_model_sign_in: None,
@@ -142,20 +146,31 @@ impl SessionUi {
             skill_commands_cache: Vec::new(),
             bash_activities: serde_json::json!({"activities": []}),
             bash_list_epoch: 0,
+            session_closed: false,
             bash_updates: activity_updates.bash,
             factory_graph: serde_json::json!({"runs": []}),
+            factory_overview: serde_json::json!({"runs": []}),
             factory_view_session: None,
             factory_refresh_in_flight: false,
             factory_refresh_queued: false,
             factory_list_epoch: 0,
+            factory_node_epoch: 0,
             factory_updates: activity_updates.factory,
+            library_updates: activity_updates.library,
+            library_list_epoch: 0,
+            library_detail_epoch: 0,
+            library_overview_in_flight: false,
+            library_overview_epoch: 0,
             factory_selected_run: None,
             subagents_focused: false,
             activity_group: crate::chrome::ActivityGroup::Subagents,
             subagent_counts: crate::subagents::SubagentCounts::default(),
             session_file: None,
             pending_selection: None,
+            pending_selection_rlm_depth: None,
+            pending_selection_origin: None,
             return_to_agents_view: !options.no_session,
+            panel_returns_to_agents_view: false,
             client_auth: options.client_auth.clone(),
             keybindings: options.keybindings.clone(),
             prompt_stash: options.prompt_stash.clone(),
@@ -168,22 +183,14 @@ impl SessionUi {
             prompt_orders: orders_tx,
             input_submission_generation: 0,
             prompt_in_flight: 0,
-            transcript_stale: false,
-            transcript_epoch: 0,
-            backfill_compaction_count: None,
-            backfill_leaf_id: None,
-            transcript_backfill: None,
-            pending_backfill: None,
-            backfill_seam: crate::snapshot::BackfillSeam::Preserve,
-            backfill_notes,
+            compaction_settled: false,
+            window: super::window::TranscriptWindow::default(),
+            page_notes,
             telemetry: options.telemetry.clone(),
             scroll_adoption_emitted: false,
             exit_reason: "daemon_closed",
-            reconnect: None,
-            daemon_closing_notice: None,
-            transport_lost: None,
+            connection: crate::interactive::reconnect::Connection::Connected,
             pending_rebind: None,
-            reconnection_failed: None,
             exit_guard: crate::exit_guard::ExitGuard::new(),
             escape_repeat_action: None,
             escape_repeat_until: None,
@@ -193,6 +200,7 @@ impl SessionUi {
             user_bash_started_at: None,
             user_bash_counter: 0,
             resync_bash: None,
+            attach_compacting: None,
             loader_anchor_ms: None,
             side_bash: None,
             side_bash_discarded: None,
@@ -207,6 +215,7 @@ impl SessionUi {
             copies: Vec::new(),
             pressed_hyperlink: None,
             left_mouse_dragged: false,
+            dismissed_selection_on_press: false,
             opened_urls: Vec::new(),
             pressed_click: None,
             click_adoption_emitted: false,
@@ -253,6 +262,7 @@ impl SessionUi {
             self.client.hard_close();
             anyhow::bail!("the session's durable id is unknown; cannot reattach");
         }
+        let anchor = self.reader_anchor(view);
         let attach = tokio::time::timeout(
             REATTACH_BUDGET,
             self.attach_session(&durable, DockFold::Held),
@@ -276,19 +286,25 @@ impl SessionUi {
                 return Ok(ReattachOutcome::AttachBudgetExceeded);
             }
         }
-        // Flush the attach snapshot BEFORE the banner lands: `rebuild_view` replaces the transcript
+        // Flush the attach snapshot BEFORE the banner lands: the rebuild replaces the transcript
         // from the snapshot, so the banner must come after it to survive the rebuild.
-        self.rebuild_view(view, &RebuildKind::Resync);
+        self.resync_view(anchor, view).await;
         match kind {
             RecoveryKind::Update => match complete {
                 Some(false) => view.push_entry(crate::chat::ChatEntry::Status {
                     text: "Reconnected — the daemon is finishing its restore; queued work resumes when the session comes up.".to_string(),
                     kind: crate::chat::StatusKind::Info,
                 }),
+                // A supervisor that kept serving (an abandoned update) names no update.
                 _ => view.push_entry(crate::chat::ChatEntry::Status {
-                    text: format!(
-                        "Reconnected to Prime Agent (update {update_id}) — your session and queued work resumed."
-                    ),
+                    text: if update_id.is_empty() {
+                        "Reconnected to Prime Agent — your session and queued work resumed."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Reconnected to Prime Agent (update {update_id}) — your session and queued work resumed."
+                        )
+                    },
                     kind: crate::chat::StatusKind::Info,
                 }),
             },
@@ -396,6 +412,12 @@ impl SessionUi {
         };
         self.user_bash_running = resync_bash.snap_running;
         self.resync_bash = Some(resync_bash);
+        self.attach_compacting = Some(
+            state
+                .and_then(|state| state.get("isCompacting"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
         let reconstructed = reconstruct(&attach);
         let mounted_session_changes = previous != attach.active_session_id;
         self.active_session_id = attach.active_session_id;
@@ -421,11 +443,11 @@ impl SessionUi {
         // keeps a cursor-less attach from stashing a handoff.
         self.last_event_sequence = reconstructed.last_event_sequence;
         self.attach_cursor_present = reconstructed.cursor_present;
-        // The closing notice is per-connection: it clears on every attach, so a later bare session
-        // stop must not route into a stale shutdown recovery's reconnect hang.
-        self.daemon_closing_notice = None;
+        self.connection
+            .on(crate::interactive::reconnect::ConnectionEvent::Attached);
         self.session_name.clone_from(&reconstructed.session_name);
         self.service_tier.clone_from(&reconstructed.service_tier);
+        self.pending_model_fallback_message = reconstructed.model_fallback_message;
         self.session_file = attach
             .snapshot
             .get("state")
@@ -454,7 +476,9 @@ impl SessionUi {
         // land in the autocomplete provider when the response arrives.
         self.spawn_command_catalog_refresh();
         // The dock's bash rows follow the same `dock_fold` contract; a failed fold
-        // fetch leaves the cleared registry (the 2s poll refills).
+        // fetch leaves the cleared registry (the 2s poll refills). The attached
+        // session is live, so its kernel-bash list flows again.
+        self.session_closed = false;
         match dock_fold {
             DockFold::FirstFrame | DockFold::Fresh => {
                 self.bash_activities = serde_json::json!({"activities": []});
@@ -490,14 +514,21 @@ impl SessionUi {
         self.pending_snapshot = Some(reconstructed.chat);
         self.loader_anchor_ms = reconstructed.last_user_prompt_ms;
         self.goal_view.seed(reconstructed.goal.unwrap_or_default());
+        self.settled = None;
+        self.outcome_after_compaction = None;
         // The resynced state owns the loader: a turn still live behind the
-        // re-attach keeps the spinner, one that died with the old link does not.
-        let streaming = attach.snapshot.get("state").is_some_and(|state| {
-            ["isStreaming", "isCompacting"]
-                .iter()
-                .any(|flag| state.get(flag).and_then(Value::as_bool).unwrap_or(false))
-        });
+        // re-attach keeps the spinner, one that died with the old link does
+        // not. A compaction in flight seeds the compaction loader instead
+        // (see `rebuild_view`): its `compaction_end` clears it.
+        let streaming = attach
+            .snapshot
+            .get("state")
+            .and_then(|state| state.get("isStreaming"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         self.turn_active = streaming;
+        self.run_open = streaming;
+        self.run_outcome = crate::program_status::Status::Done;
         self.streaming_index = None;
         // The turn-end watermark restarts only when the mounted session CHANGES: an end owed by the
         // detached session's stream must not pin the watermark (without the reset a later prompt's
@@ -517,15 +548,13 @@ impl SessionUi {
         // The rebuild's first frame materializes the visible window; arm the
         // post-frame trim so its wrap/render churn returns too.
         self.trim_after_frame = true;
-        self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
-        self.transcript_backfill = None;
-        self.backfill_seam = reconstructed.backfill_seam;
-        self.backfill_compaction_count = attach.snapshot["state"]["compactionCount"].as_u64();
-        self.backfill_leaf_id = attach.snapshot["state"]["leafId"]
-            .as_str()
-            .map(str::to_owned);
-        self.pending_backfill =
-            Some(reconstructed.history_before).filter(|history_before| *history_before > 0);
+        self.window.reset(
+            attach.snapshot["state"]["leafId"]
+                .as_str()
+                .map(str::to_owned),
+            reconstructed.history_before_entry_id,
+            reconstructed.backfill_seam,
+        );
         Ok(())
     }
 
@@ -542,6 +571,26 @@ impl SessionUi {
         std::time::Instant::now().checked_sub(std::time::Duration::from_millis(age))
     }
 
+    /// The one transcript replacement: clear the chat, render the entries,
+    /// and re-register decoded pending tool cards.
+    pub(crate) fn replace_transcript(&mut self, entries: Vec<ChatEntry>, view: &mut AgentView) {
+        view.clear_chat();
+        self.last_status_index = None;
+        self.pressed_click = None;
+        self.pending_tools.clear();
+        self.aborted_tools.clear();
+        for entry in entries {
+            view.push_entry(entry);
+        }
+        for entry in &view.chat {
+            if let ChatEntry::Tool(card) = entry {
+                if card.result.is_none() || card.result_partial {
+                    self.pending_tools.insert(card.id.clone());
+                }
+            }
+        }
+    }
+
     /// Fold the pending snapshot into the view (fresh transcript, footer
     /// labels). Called after attach and after every session switch.
     pub(crate) fn rebuild_view(&mut self, view: &mut AgentView, kind: &RebuildKind) {
@@ -554,7 +603,7 @@ impl SessionUi {
         // A rebind replaces the whole view: the previous session's open bash view
         // dies with its transcript, and the tok/sec stats restart per session.
         if matches!(kind, RebuildKind::Rebind) {
-            view.bash_view = None;
+            view.close_overlay_if(|overlay| matches!(overlay, Overlay::Bash(_)));
             // The factory view dies the same death — it snapshots the
             // previous session's kernel runs, and its refresh lane must
             // not keep polling the new session's kernel for a view
@@ -577,38 +626,89 @@ impl SessionUi {
                 .as_deref()
                 .is_some_and(|session| session != self.session_id)
             {
-                view.factory_view = None;
+                view.close_overlay_if(|overlay| matches!(overlay, Overlay::Factory { .. }));
                 self.factory_selected_run = None;
                 self.factory_view_session = None;
                 self.factory_graph = serde_json::json!({"runs": []});
+            }
+            // A same-session reattach replaces the worker but keeps this
+            // mounted page, so retarget its outstanding node request to the
+            // new active-session id. The epoch drops any reply from before
+            // the reattach instead of leaving the page blank.
+            let reattached_node = self
+                .factory_view_session
+                .as_deref()
+                .filter(|session| *session == self.session_id.as_str())
+                .and(view.run_page())
+                .and_then(|factory_view| factory_view.node.as_ref())
+                .map(|node| {
+                    (
+                        node.run_id.clone(),
+                        node.state_id.clone(),
+                        // The instance the user asked for: a view still
+                        // loading it (a return from a child session) has
+                        // no selection yet, only the requested selector.
+                        node.target().instance,
+                    )
+                });
+            if let Some((run_id, state_id, selector)) = reattached_node {
+                self.open_factory_node(view, &run_id, &state_id, selector);
             }
             // The goal panel dies with the old session too: it is a
             // snapshot of the previous session's goal state, and until
             // the new session's own `goal_update` lands it would keep
             // owning the frame over the rebind with stale content.
-            view.goal_panel = None;
-            view.info_panel = None;
+            // The machines page dies only when another session took its
+            // place (it tells its own rows from other sessions' by the
+            // session that opened it); a same-session reattach keeps it,
+            // like the run page.
+            let foreign_page =
+                |page: &crate::factory_view::LibraryView| !page.opened_by(&self.session_id);
+            view.close_overlay_if(|overlay| match overlay {
+                Overlay::Goal(_) | Overlay::Info(_) => true,
+                Overlay::Library(page) => foreign_page(page),
+                _ => false,
+            });
+            if let Some(Overlay::Factory { page, .. }) = view.overlay.as_mut() {
+                if page.as_deref().is_some_and(foreign_page) {
+                    *page = None;
+                }
+            }
+            // An agents-view panel the rebind tore down takes its return-to-agents-view flag
+            // with it; a kept machines or run page keeps it.
+            self.panel_returns_to_agents_view &= matches!(
+                view.overlay,
+                Some(Overlay::Factory { .. } | Overlay::Library(_))
+            );
             self.speed_stats = None;
             view.chrome.speed_text = None;
         }
-        view.clear_chat();
-        self.last_status_index = None;
-        self.pressed_click = None;
-        self.pending_tools.clear();
-        self.aborted_tools.clear();
-        if let Some(items) = self.pending_snapshot.take() {
-            for entry in items {
-                view.push_entry(entry);
+        // Retry countdowns belong to the previous event stream. The fresh
+        // snapshot's activity flags own this attachment; only a new retry
+        // event can establish a countdown for it.
+        view.retry = None;
+        // A compaction in flight behind the attach keeps its loader until its
+        // `compaction_end`; the snapshot names no reason, so the wire's
+        // fallback (`manual`) labels it.
+        if let Some(compacting) = self.attach_compacting.take() {
+            view.compaction = None;
+            if compacting {
+                view.compaction_generation += 1;
+                view.compaction = Some(CompactionState {
+                    reason: CompactionReason::Manual,
+                    custom_instructions: None,
+                    summary: String::new(),
+                });
             }
         }
-        // The rebuild re-registers the live tool cards (the resumed turn's streamed calls re-enter
-        // the pending map): a post-reconnect failure frame can still settle them.
-        for entry in &view.chat {
-            if let ChatEntry::Tool(card) = entry {
-                if card.result.is_none() || card.result_partial {
-                    self.pending_tools.insert(card.id.clone());
-                }
-            }
+        let snapshot = self.pending_snapshot.take().unwrap_or_default();
+        self.replace_transcript(snapshot, view);
+        if let Some(message) = self.pending_model_fallback_message.take() {
+            view.push_entry(ChatEntry::Status {
+                text: format!("\u{26a0} {message}"),
+                kind: crate::chat::StatusKind::Warning,
+            });
+            self.last_status_index = None;
         }
         if let Some(model) = self.pending_model.take() {
             view.chrome.model_id = Some(model);
@@ -694,7 +794,7 @@ impl SessionUi {
         view.follow();
         // An open `/heartbeats` picker follows the rebuilt session's catalog — otherwise a rebind
         // leaves it showing the previous session's rows.
-        if let Some(picker) = view.heartbeats_picker.as_mut() {
+        if let Some(Overlay::Heartbeats(picker)) = view.overlay.as_mut() {
             picker.apply_catalog(self.heartbeat_catalog.clone(), None);
         }
         // The brand splash is the EMPTY chat's header: a rebuild that folds a non-empty transcript
@@ -778,16 +878,677 @@ impl SessionUi {
 }
 
 #[cfg(all(test, unix))]
+pub(super) use backfill_tests::mock_session_with_handler;
+
+#[cfg(all(test, unix))]
 mod backfill_tests {
     use super::*;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    /// One session attached over a mock daemon that answers `attach` and `get_messages`.
+    async fn mock_session(
+        socket: &std::path::Path,
+        backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
+    ) -> (SessionUi, tokio::task::JoinHandle<()>) {
+        mock_session_with_capabilities(socket, backfill_tx, &[]).await
+    }
+
+    /// The mock session whose daemon hello advertises `capabilities`.
+    async fn mock_session_with_capabilities(
+        socket: &std::path::Path,
+        backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
+        capabilities: &[&str],
+    ) -> (SessionUi, tokio::task::JoinHandle<()>) {
+        mock_session_with_handler(socket, backfill_tx, capabilities, |kind, _| {
+            (kind == "get_messages").then(|| {
+                json!({"messages": [{"role": "user", "content": "rebuilt transcript", "timestamp": 1}]})
+            })
+        })
+        .await
+    }
+
+    /// Mock session whose daemon server delegates each incoming command to `handle_command`
+    /// (`None` falls back to the standard `attach` snapshot or `{}`).
+    pub(in crate::session_ui) async fn mock_session_with_handler<F>(
+        socket: &std::path::Path,
+        backfill_tx: mpsc::UnboundedSender<TranscriptPageNote>,
+        capabilities: &[&str],
+        mut handle_command: F,
+    ) -> (SessionUi, tokio::task::JoinHandle<()>)
+    where
+        F: FnMut(&str, &Value) -> Option<Value> + Send + 'static,
+    {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let mut hello = serde_json::to_vec(&json!({
+            "type": "daemon_hello",
+            "protocol": {"name": "prime-agent.daemon", "version": 7},
+            "serverCapabilities": capabilities,
+            "clientId": "mock",
+        }))
+        .unwrap();
+        hello.push(b'\n');
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            write.write_all(&hello).await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let command = &request["command"];
+                let kind = command["type"].as_str().unwrap();
+                let data = handle_command(kind, command).unwrap_or_else(|| match kind {
+                    "attach" => json!({
+                        "activeSessionId": "s1", "snapshot": {
+                            "activeSessionId": "s1", "summary": {"id": "s1", "cwd": "/tmp"},
+                            "state": {"sessionId": "s1", "cwd": "/tmp", "isStreaming": false},
+                            "messages": [], "historyBefore": 1, "lastEventSequence": 0,
+                        }, "replay": {"status": "complete", "toSequence": 0},
+                        "lastEventSequence": 0,
+                    }),
+                    _ => json!({}),
+                });
+                let mut reply = serde_json::to_vec(&json!({
+                    "type": "response", "id": request["id"], "command": kind,
+                    "success": true, "data": data,
+                }))
+                .unwrap();
+                reply.push(b'\n');
+                write.write_all(&reply).await.unwrap();
+            }
+        });
+        let mut options =
+            crate::interactive::tests::options(crate::interactive::ModelSelection::default());
+        options.socket_path = socket.to_path_buf();
+        options.session = SessionSelection::Attach("s1".to_string());
+        let (client, _events) = DaemonClient::connect(socket).await.unwrap();
+        let session = SessionUi::open(
+            client,
+            &options,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            ActivityUpdates {
+                heartbeats: mpsc::unbounded_channel().0,
+                bash: mpsc::unbounded_channel().0,
+                factory: mpsc::unbounded_channel().0,
+                library: mpsc::unbounded_channel().0,
+                commands: mpsc::unbounded_channel().0,
+            },
+            backfill_tx,
+        )
+        .await
+        .unwrap();
+        (session, server)
+    }
+
+    /// A drill-in reply that lands after a run page opened over the machines page drops: Esc
+    /// from the run page returns to the list as it was left, not to a drill-in.
     #[tokio::test]
-    async fn a_rebuild_rejects_an_already_queued_backfill_note() {
+    async fn a_drill_in_reply_behind_the_run_page_drops() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("drill.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            let page = crate::factory_view::LibraryView::new(Vec::new(), Vec::new(), 20);
+            view.overlay = Some(Overlay::Factory {
+                run: crate::factory_view::FactoryView::from_reply(&json!({ "runs": [] }), 12),
+                page: Some(Box::new(page)),
+            });
+            let graph = json!({
+                "runId": null, "specId": "rsi", "state": null,
+                "machine": {"states": [{"id": "plan", "entry": true}], "transitions": [], "order": ["plan"]},
+                "nodes": [],
+            });
+            session.apply_library_update(
+                crate::session_ui::LibraryUpdate::Detail {
+                    session: session.active_session_id.clone(),
+                    epoch: session.library_detail_epoch,
+                    name: "rsi".to_string(),
+                    result: Ok(graph),
+                },
+                &mut view,
+            );
+            let page = view.machines_page().expect("the machines page stays under the run page");
+            let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+            let text: String = page
+                .render(&theme, 80, &crate::keybindings::KeybindingsManager::new())
+                .iter()
+                .flatten()
+                .map(|span| span.content.as_str())
+                .collect();
+            assert!(!text.contains("machine: rsi"), "the hidden page stays on its list: {text}");
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and fold complete within ten seconds");
+    }
+
+    /// A node view remounted on a cold run cache (the run is not listed yet) keeps its template
+    /// files unloaded, so a later refresh still fetches them; it never settles them as empty.
+    #[tokio::test]
+    async fn a_cold_cache_node_mount_keeps_its_files_fetch_pending() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("cold.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["factory_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_agents_view_panel(
+                crate::interactive::SessionPanel::FactoryRuns {
+                    row: Some(crate::factory_view::FactoryRow::header("run-1")),
+                    node: Some(crate::factory_view::node::NodeTarget {
+                        run_id: "run-1".to_string(),
+                        state_id: "worker".to_string(),
+                        instance: None,
+                    }),
+                },
+                true,
+                &mut view,
+            );
+            let node = view
+                .run_page()
+                .and_then(|factory_view| factory_view.node.as_ref())
+                .expect("the node view mounts");
+            assert!(
+                node.files.is_none(),
+                "the files stay unloaded on a cold cache"
+            );
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and node mount complete within ten seconds");
+    }
+
+    /// A same-session rebind re-requests the instance the node view asked for. A view that came
+    /// back from a child session is still loading that instance: it has no selection yet, only
+    /// the requested selector, and the rebind's new request must keep it.
+    #[tokio::test]
+    async fn a_same_session_rebind_keeps_the_requested_node_instance() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("node.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["factory_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_agents_view_panel(
+                crate::interactive::SessionPanel::FactoryRuns {
+                    row: Some(crate::factory_view::FactoryRow::header("run-1")),
+                    node: Some(crate::factory_view::node::NodeTarget {
+                        run_id: "run-1".to_string(),
+                        state_id: "worker".to_string(),
+                        instance: Some((0, 1)),
+                    }),
+                },
+                true,
+                &mut view,
+            );
+            let target = |view: &AgentView| {
+                view.run_page()
+                    .and_then(|factory_view| factory_view.node.as_ref())
+                    .map(crate::factory_view::node::NodeView::target)
+                    .and_then(|target| target.instance)
+            };
+            assert_eq!(
+                target(&view),
+                Some((0, 1)),
+                "the remount asks for the instance"
+            );
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            assert_eq!(
+                target(&view),
+                Some((0, 1)),
+                "the rebind's request keeps the instance the user asked for"
+            );
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open, node mount and rebind complete within ten seconds");
+    }
+
+    /// A node reply addressed to the active id a reattach replaced still settles its request:
+    /// the epoch alone names the request, so the run refresh keeps refetching the node.
+    #[tokio::test]
+    async fn a_node_reply_for_a_replaced_active_id_settles_its_request() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("reply.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["factory_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_agents_view_panel(
+                crate::interactive::SessionPanel::FactoryRuns {
+                    row: Some(crate::factory_view::FactoryRow::header("run-1")),
+                    node: Some(crate::factory_view::node::NodeTarget {
+                        run_id: "run-1".to_string(),
+                        state_id: "worker".to_string(),
+                        instance: None,
+                    }),
+                },
+                true,
+                &mut view,
+            );
+            let in_flight = |view: &AgentView| {
+                view.run_page()
+                    .and_then(|factory_view| factory_view.node.as_ref())
+                    .is_some_and(crate::factory_view::node::NodeView::request_in_flight)
+            };
+            assert!(in_flight(&view), "the mount sends the node request");
+            let request_epoch = session.factory_node_epoch;
+            // A same-session reattach replaces the active id while the request is out.
+            session.active_session_id = "reattached-worker".to_string();
+            session.apply_factory_update(
+                crate::session_ui::FactoryUpdate::Node {
+                    run_id: "run-1".to_string(),
+                    state_id: "worker".to_string(),
+                    request_epoch,
+                    result: Err("worker replaced".to_string()),
+                },
+                &mut view,
+            );
+            assert!(!in_flight(&view), "the reply settles the request");
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open, node mount and reply complete within ten seconds");
+    }
+
+    /// A same-session rebind while the node's template-files fetch is out sends a new fetch on
+    /// the reattached active session: the old fetch's reply names the replaced session and is
+    /// dropped, so the view must not keep waiting on it.
+    #[tokio::test]
+    async fn a_same_session_rebind_refetches_the_node_files_in_flight() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("files.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["factory_activity"],
+            )
+            .await;
+            let (factory_tx, mut factory_rx) = mpsc::unbounded_channel();
+            session.factory_updates = factory_tx;
+            session.factory_graph = json!({"runs": [
+                {"runId": "run-1", "specId": "pipeline", "machine": {"states": []}},
+            ]});
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_agents_view_panel(
+                crate::interactive::SessionPanel::FactoryRuns {
+                    row: Some(crate::factory_view::FactoryRow::header("run-1")),
+                    node: Some(crate::factory_view::node::NodeTarget {
+                        run_id: "run-1".to_string(),
+                        state_id: "worker".to_string(),
+                        instance: None,
+                    }),
+                },
+                true,
+                &mut view,
+            );
+            session.active_session_id = "s1-reattached".to_string();
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            loop {
+                let update = factory_rx
+                    .recv()
+                    .await
+                    .expect("the session holds the sender");
+                if matches!(
+                    update,
+                    crate::session_ui::FactoryUpdate::NodeFiles { ref session, .. }
+                        if session == "s1-reattached"
+                ) {
+                    break;
+                }
+            }
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("the rebind sends a files fetch on the reattached session within ten seconds");
+    }
+
+    /// A rebind that tears down an agents-view panel drops its return: a later dock-opened shells
+    /// panel closes back to the dock, never to the agents view.
+    #[tokio::test]
+    async fn a_rebind_drops_the_agents_view_panel_return() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("panel.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_agents_view_panel(
+                crate::interactive::SessionPanel::Shells { shell_id: None },
+                true,
+                &mut view,
+            );
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            assert!(
+                !matches!(view.overlay, Some(Overlay::Bash(_))),
+                "the rebind tore the panel down"
+            );
+            session.open_bash_view(&mut view);
+            let esc = crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            );
+            session.handle_bash_view_key(esc, &mut view).unwrap();
+            assert!(
+                !matches!(view.overlay, Some(Overlay::Bash(_))),
+                "Esc closed the dock's panel"
+            );
+            assert!(
+                !session.open_agents_view && !session.exit_requested,
+                "the dock's panel closes to the dock"
+            );
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open, rebind and panel close complete within ten seconds");
+    }
+
+    /// A same-session rebind keeps the machines page; a page another session opened closes.
+    #[tokio::test]
+    async fn a_same_session_rebind_keeps_the_machines_page() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("machines.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            let page = |owner: &str| {
+                Overlay::Library(crate::factory_view::LibraryView::new(
+                    Vec::new(),
+                    vec![owner.to_string()],
+                    20,
+                ))
+            };
+            view.overlay = Some(page(&session.session_id.clone()));
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            assert!(
+                matches!(view.overlay, Some(Overlay::Library(_))),
+                "the same session's page stays"
+            );
+            view.overlay = Some(page("another-session"));
+            session.rebuild_view(&mut view, &RebuildKind::Rebind);
+            assert!(view.overlay.is_none(), "another session's page closes");
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and rebinds complete within ten seconds");
+    }
+
+    /// An agents-view shell open selects its shell in the Bash panel, also when the shell lands in
+    /// a later poll than the panel's first (empty) snapshot.
+    #[tokio::test]
+    async fn an_agents_view_shell_open_selects_its_shell() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("shell.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let shells = json!({"activities": [
+                {"id": "a", "command": "cargo build", "status": "running"},
+                {"id": "s2", "command": "sleep 600", "status": "running"},
+            ]});
+            for preloaded in [true, false] {
+                let theme =
+                    || crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+                let mut view = AgentView::new(theme());
+                session.bash_activities = if preloaded {
+                    shells.clone()
+                } else {
+                    json!({"activities": []})
+                };
+                session.open_agents_view_panel(
+                    crate::interactive::SessionPanel::Shells {
+                        shell_id: Some("s2".to_string()),
+                    },
+                    true,
+                    &mut view,
+                );
+                if !preloaded {
+                    session.apply_bash_activity(
+                        crate::session_ui::bash::BashActivityUpdate::List {
+                            session: session.active_session_id.clone(),
+                            epoch: session.bash_list_epoch,
+                            data: shells.clone(),
+                        },
+                        &mut view,
+                    );
+                }
+                let Some(Overlay::Bash(bash_view)) = &view.overlay else {
+                    panic!("the Bash panel is open");
+                };
+                let lines = bash_view.render(&theme(), 80, view.editor.keybindings());
+                let selected = lines
+                    .iter()
+                    .map(|line| {
+                        line.iter()
+                            .map(|span| span.content.as_str())
+                            .collect::<String>()
+                    })
+                    .find(|text| text.starts_with('\u{203a}'))
+                    .expect("a selected row");
+                assert!(
+                    selected.contains("sleep 600"),
+                    "preloaded {preloaded}: {selected}"
+                );
+            }
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and both panel opens complete within ten seconds");
+    }
+
+    /// A reload outcome closes only the reload box: the settings menu that started the reload stays
+    /// open.
+    #[tokio::test]
+    async fn a_reload_outcome_leaves_the_settings_menu_open() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("reload.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_settings_menu(&mut view).await;
+            session
+                .apply_reload_outcome(Err("reload failed".to_string()), &mut view)
+                .await;
+            assert!(matches!(view.overlay, Some(Overlay::Settings(_))));
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and reload outcome complete within ten seconds");
+    }
+
+    /// The open `/heartbeats` view paints its next-run column from the clock at paint time, so
+    /// the 2s countdown tick repaints it.
+    #[tokio::test]
+    async fn the_countdown_tick_repaints_the_open_heartbeats_view() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("countdown.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.open_heartbeats_view(&mut view);
+            session.dirty = false;
+            session.refresh_heartbeat_countdowns(&mut view);
+            assert!(session.dirty);
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open completes within ten seconds");
+    }
+
+    /// Every successful attach clears an expired re-attach window's failure: the flag is
+    /// per-connection, so a recovered connection must not keep refusing submits.
+    #[tokio::test]
+    async fn an_attach_clears_the_reconnection_failure() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("reconnect.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            session.connection = crate::interactive::reconnect::Connection::SessionPlaneFailed(
+                "the session worker is gone".to_string(),
+            );
+            session.attach_session("s1", DockFold::Held).await.unwrap();
+            assert!(matches!(
+                session.connection,
+                crate::interactive::reconnect::Connection::Connected
+            ));
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and re-attach complete within ten seconds");
+    }
+
+    /// The stopped session's shell as the daemon still lists it while its teardown runs.
+    fn teardown_shell() -> Value {
+        json!({"activities": [{"id": "a", "command": "sleep 600", "status": "running"}]})
+    }
+
+    fn close_active_session(session: &mut SessionUi, view: &mut AgentView) {
+        session.apply_client_event(
+            crate::daemon_client::DaemonClientEvent::SessionClosed {
+                active_session_id: session.active_session_id.clone(),
+                reason: "killed".to_string(),
+            },
+            view,
+        );
+    }
+
+    /// A closed session has no live shells: neither a list issued before the close nor the next
+    /// poll's list repopulates the dock, even while the daemon still lists the shell.
+    #[tokio::test]
+    async fn a_closed_session_renders_zero_shells() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("closed.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["kernel_bash_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.bash_activities = teardown_shell();
+            session.spawn_bash_activity_refresh();
+            let in_flight = session.bash_list_epoch;
+            close_active_session(&mut session, &mut view);
+            session.spawn_bash_activity_refresh();
+            for epoch in [in_flight, session.bash_list_epoch] {
+                session.apply_bash_activity(
+                    crate::session_ui::bash::BashActivityUpdate::List {
+                        session: session.active_session_id.clone(),
+                        epoch,
+                        data: teardown_shell(),
+                    },
+                    &mut view,
+                );
+                assert_eq!(session.activity_dock_state().shells, Vec::<String>::new());
+            }
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open and close complete within ten seconds");
+    }
+
+    /// An attach after a close lists the attached session's shells again.
+    #[tokio::test]
+    async fn an_attach_after_a_close_renders_its_shells() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("reopen.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["kernel_bash_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            close_active_session(&mut session, &mut view);
+            session.attach_session("s1", DockFold::Held).await.unwrap();
+            session.apply_bash_activity(
+                crate::session_ui::bash::BashActivityUpdate::List {
+                    session: session.active_session_id.clone(),
+                    epoch: session.bash_list_epoch,
+                    data: teardown_shell(),
+                },
+                &mut view,
+            );
+            assert_eq!(session.activity_dock_state().shells.len(), 1);
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session open, close and re-attach complete within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn an_attach_summary_model_fallback_warns_at_the_session_open() {
         tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("backfill.sock");
+        let socket = dir.path().join("fallback.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -800,15 +1561,17 @@ mod backfill_tests {
                 let data = match kind {
                     "attach" => json!({
                         "activeSessionId": "s1", "snapshot": {
-                            "activeSessionId": "s1", "summary": {"id": "s1", "cwd": "/tmp"},
+                            "activeSessionId": "s1",
+                            "summary": {
+                                "id": "s1", "cwd": "/tmp",
+                                "modelFallbackMessage":
+                                    "Default model prime-inference/internal/glm-5.3-fast is not available. Using prime-inference/z-ai/glm-5.3",
+                            },
                             "state": {"sessionId": "s1", "cwd": "/tmp", "isStreaming": false},
-                            "messages": [], "historyBefore": 1, "lastEventSequence": 0,
+                            "messages": [], "lastEventSequence": 0,
                         }, "replay": {"status": "complete", "toSequence": 0},
                         "lastEventSequence": 0,
                     }),
-                    "get_messages" => {
-                        json!({"messages": [{"role": "user", "content": "rebuilt transcript", "timestamp": 1}]})
-                    }
                     _ => json!({}),
                 };
                 let mut reply = serde_json::to_vec(&json!({
@@ -820,12 +1583,11 @@ mod backfill_tests {
                 write.write_all(&reply).await.unwrap();
             }
         });
-            let mut options =
-                crate::interactive::tests::options(crate::interactive::ModelSelection::default());
+        let mut options =
+            crate::interactive::tests::options(crate::interactive::ModelSelection::default());
         options.socket_path = socket.clone();
         options.session = SessionSelection::Attach("s1".to_string());
         let (client, _events) = DaemonClient::connect(&socket).await.unwrap();
-        let (backfill_tx, mut backfill_rx) = mpsc::unbounded_channel();
         let mut session = SessionUi::open(
             client,
             &options,
@@ -842,37 +1604,42 @@ mod backfill_tests {
                 heartbeats: mpsc::unbounded_channel().0,
                 bash: mpsc::unbounded_channel().0,
                 factory: mpsc::unbounded_channel().0,
+                library: mpsc::unbounded_channel().0,
                 commands: mpsc::unbounded_channel().0,
             },
-            backfill_tx.clone(),
+            mpsc::unbounded_channel().0,
         )
         .await
         .unwrap();
-        let old_epoch = session.transcript_epoch;
-        assert!(backfill_tx
-            .send(TranscriptBackfillNote {
-                epoch: old_epoch,
-                entries: Ok(crate::snapshot::transcript_to_entries(&[
-                    json!({"role": "user", "content": "stale history", "timestamp": 0}),
-                ])),
-            })
-            .is_ok());
         let mut view = AgentView::new(crate::theme::Theme::builtin(
             "prime",
             crate::theme::ColorMode::TrueColor,
         ));
-        session.rebuild_transcript(&mut view).await;
-        assert_ne!(session.transcript_epoch, old_epoch);
-        assert_eq!(view.chat.len(), 1, "rebuild applied the current transcript");
-        let expected = view.chat.clone();
-        // Deliver the note that was demonstrably queued before the real rebuild.
-        session.apply_transcript_backfill(backfill_rx.try_recv().unwrap(), &mut view);
+        session.rebuild_view(&mut view, &RebuildKind::Rebind);
+        let warnings: Vec<String> = view
+            .chat
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Status { text, kind } if *kind == crate::chat::StatusKind::Warning => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            view.chat, expected,
-            "an obsolete queued page cannot prepend rows after rebuild"
+            warnings,
+            vec!["\u{26a0} Default model prime-inference/internal/glm-5.3-fast is not available. Using prime-inference/z-ai/glm-5.3".to_string()],
+            "the startup fallback warns once at the open"
+        );
+        session.rebuild_view(&mut view, &RebuildKind::Resync);
+        assert!(
+            view.chat
+                .iter()
+                .all(|entry| !matches!(entry, ChatEntry::Status { kind: crate::chat::StatusKind::Warning, .. })),
+            "a second rebuild adds no second warning"
         );
         drop(session);
         server.abort();
-        }).await.expect("mock session open, rebuild and stale-note delivery complete within ten seconds");
+        }).await.expect("mock session open, warning rebuild complete within ten seconds");
     }
 }

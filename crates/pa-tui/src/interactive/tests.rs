@@ -65,6 +65,61 @@ fn the_shutdown_recovery_uses_the_ts_window_and_poll() {
     assert_eq!(lost.delay, Duration::from_secs(2));
 }
 
+/// An update closing outranks an announced shutdown's recovery in flight (TS #2458): the §10.2
+/// resume driver replaces it.
+#[test]
+fn an_update_notice_replaces_the_shutdown_recovery() {
+    let mut connection = Connection::Connected;
+    connection.on(ConnectionEvent::ShutdownNotice);
+    assert!(
+        matches!(&connection, Connection::Recovering(driver) if driver.kind == RecoveryKind::Shutdown)
+    );
+    connection.on(ConnectionEvent::UpdateNotice);
+    assert!(
+        matches!(&connection, Connection::Recovering(driver) if driver.kind == RecoveryKind::Update)
+    );
+}
+
+/// A failed reattach after an update notice backs off and retries inside the window (an
+/// abandoned update's relaunching worker); only the window's expiry detaches.
+#[test]
+fn an_update_reattach_failure_retries_until_the_window_expires() {
+    let mut connection = Connection::Connected;
+    connection.on(ConnectionEvent::UpdateNotice);
+    let effect = connection.on(ConnectionEvent::ReattachFailed("timed out".to_string()));
+    assert_eq!(effect, ConnectionEffect::None);
+    assert!(
+        matches!(&connection, Connection::Recovering(driver) if driver.kind == RecoveryKind::Update && driver.delay == Duration::from_secs(2))
+    );
+    if let Connection::Recovering(driver) = &mut connection {
+        driver.deadline = tokio::time::Instant::now() - Duration::from_secs(1);
+    }
+    assert!(matches!(
+        connection.on(ConnectionEvent::AttemptLanded),
+        ConnectionEffect::Exit {
+            reason: "update_reconnect_failed",
+            ..
+        }
+    ));
+}
+
+/// A supervisor loss while the session-plane driver retries hands the recovery to the full driver:
+/// the session-plane retry would ride the dead supervisor client.
+#[test]
+fn a_supervisor_loss_during_a_session_reattach_starts_the_full_recovery() {
+    let mut connection = Connection::Connected;
+    connection.on(ConnectionEvent::DirectLinkLost {
+        active_session_id: "s1".to_string(),
+    });
+    assert!(matches!(connection, Connection::SessionPlane(_)));
+    connection.on(ConnectionEvent::SupervisorDied {
+        direct_alive: false,
+    });
+    assert!(
+        matches!(&connection, Connection::Recovering(driver) if driver.kind == RecoveryKind::Lost)
+    );
+}
+
 #[test]
 fn flush_rows_write_crlf_and_keep_zone_markers() {
     // A marked row keeps its zero-width zone sequence inline (the flushed row persists
@@ -91,7 +146,6 @@ fn flush_rows_write_crlf_and_keep_zone_markers() {
 
 pub(crate) fn options(selection: ModelSelection) -> InteractiveOptions {
     InteractiveOptions {
-        models: None,
         socket_path: PathBuf::from("/tmp/unused.sock"),
         cwd: PathBuf::from("/tmp"),
         session_dir: None,

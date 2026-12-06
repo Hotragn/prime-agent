@@ -18,6 +18,7 @@
 //! and the tests live in `semantic_edges/tests.rs`.
 
 mod compaction;
+mod fold;
 mod ledger;
 mod stream;
 
@@ -31,12 +32,17 @@ use std::sync::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use compaction::{summary_slice_call, SemanticCompaction};
+pub use fold::{fold_semantic_edges, is_valid_acp_id, SemanticEdge, SemanticEdgeSet};
 pub(crate) use stream::wrap_stream_fn;
 
 /// The outbound request-id header (TS `MODEL_REQUEST_ID_HEADER`).
 pub const MODEL_REQUEST_ID_HEADER: &str = "X-ACP-Model-Request-ID";
+/// The outbound agent-session-id header (`verifiers.v1.semantic.ACP_AGENT_SESSION_ID_HEADER`).
+pub const AGENT_SESSION_ID_HEADER: &str = "X-ACP-Agent-Session-ID";
 /// The idempotency header carrying the same id (TS `IDEMPOTENCY_KEY_HEADER`).
 pub const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
+/// The ACP `_meta` key for exported semantic edges (`verifiers.v1.semantic.ACP_SEMANTIC_EDGES_METADATA_KEY`).
+pub const ACP_SEMANTIC_EDGES_METADATA_KEY: &str = "ai.prime.acp/semantic-edges-v1";
 /// The ledger's file name inside its owning directory (TS
 /// `SEMANTIC_EDGES_LEDGER_FILENAME`).
 pub const SEMANTIC_EDGES_LEDGER_FILENAME: &str = "semantic-edges.jsonl";
@@ -48,6 +54,27 @@ pub enum CompactionStatus {
     Completed,
     Failed,
     Cancelled,
+}
+
+/// Which parent-side action cancelled a child (the `ChildCancelled`
+/// line's actor): a user-facing tool delete, a user cancel, or the
+/// session-kill close walk. Daemon lifecycle closes (Shutdown/Replaced)
+/// are NOT parent actions and never record the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChildCancelledReason {
+    /// `rlm.delete_subagent` tore a live child down.
+    #[serde(rename = "parent_delete")]
+    ParentDelete,
+    /// The user cancelled the child's run (`cancel_rlm_child`).
+    #[serde(rename = "user_cancel")]
+    UserCancel,
+    /// The close walk killed the live child (a parent session kill).
+    #[serde(rename = "close:killed")]
+    CloseKilled,
+    /// A reason value this build does not know. The catch-all keeps a future
+    /// reason from failing the whole ledger read and disabling the recorder.
+    #[serde(other, rename = "unknown")]
+    Unknown,
 }
 
 /// One ledger line. Field order matches the TS object literals so the
@@ -87,6 +114,22 @@ pub enum SemanticEdgeLedgerEvent {
         child_session_id: String,
         request_id: String,
     },
+    /// The parent cancelled a child mid-run (nano-rlm #202's
+    /// `subagent_cancel`): an action the PARENT took, so like a spawn
+    /// it is parent -> child, anchored to the cancelling request (the
+    /// parent's last turn); the child's cancelled state is derived from
+    /// this line, not carried on it. `reason` names which parent-side
+    /// action produced the line — one line covers three actors (`rlm.
+    /// delete_subagent`, the TUI user cancel, and the session-kill close
+    /// walk), and consumers filter on it; a daemon lifecycle close
+    /// (Shutdown/Replaced) records no line at all (it is not a parent
+    /// action, so an anchored cancel would be a training-data mislabel).
+    ChildCancelled {
+        session_id: String,
+        child_session_id: String,
+        request_id: String,
+        reason: ChildCancelledReason,
+    },
     /// An event a newer writer appended (TS `JSON.parse` accepts any line
     /// and the replay ignores unknown types): forward-compatible resume.
     #[serde(other)]
@@ -125,18 +168,21 @@ fn mint_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// The two id-carrying headers one request sends (TS `modelRequestHeaders`).
+/// The id-carrying headers one request sends (`X-ACP-Model-Request-ID`,
+/// `Idempotency-Key`, and `X-ACP-Agent-Session-ID` when the session id
+/// satisfies the ACP id pattern).
 #[must_use]
 pub(crate) fn model_request_headers(
     request_id: &str,
+    agent_session_id: Option<&str>,
 ) -> std::collections::BTreeMap<String, String> {
-    [
-        (MODEL_REQUEST_ID_HEADER, request_id),
-        (IDEMPOTENCY_KEY_HEADER, request_id),
-    ]
-    .into_iter()
-    .map(|(header, id)| (header.to_string(), id.to_string()))
-    .collect()
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert(MODEL_REQUEST_ID_HEADER.to_string(), request_id.to_string());
+    headers.insert(IDEMPOTENCY_KEY_HEADER.to_string(), request_id.to_string());
+    if let Some(session_id) = agent_session_id.filter(|id| is_valid_acp_id(id)) {
+        headers.insert(AGENT_SESSION_ID_HEADER.to_string(), session_id.to_string());
+    }
+    headers
 }
 
 /// The in-flight turn a parked retry may reuse (TS `_lastTurn`): the id,
@@ -156,6 +202,14 @@ struct RecorderState {
     last_turn: Option<Turn>,
     parked_retry: Option<Turn>,
     open_compactions: HashSet<String>,
+    /// Children this parent already cancelled (the durable half of
+    /// nano-rlm #202's at-most-once `cancel_recorded` flag): a replay
+    /// rebuilds it from the ledger's `child_cancelled` lines.
+    cancelled_children: HashSet<String>,
+    /// Recorded ledger events in arrival order (populated on replay and on
+    /// every append), enabling in-memory semantic-edge export even in
+    /// `--no-session` mode where `ledger_path` is `None`.
+    events: Vec<SemanticEdgeLedgerEvent>,
 }
 
 /// Append-only semantic-edge recorder for one session (TS
@@ -230,6 +284,19 @@ impl SemanticEdgeRecorder {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// This session's durable id (carried in `X-ACP-Agent-Session-ID`).
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Snapshot of all ledger events recorded by (or replayed into) this
+    /// recorder, including in-memory `--no-session` runs.
+    #[must_use]
+    pub fn events(&self) -> Vec<SemanticEdgeLedgerEvent> {
+        self.state().events.clone()
+    }
+
     /// Durable append first, in-memory state second (TS `_append`): a
     /// failed write must not leave commit state pointing at events that
     /// never reached the ledger. Requires the state lock; returns whether
@@ -283,9 +350,20 @@ impl SemanticEdgeRecorder {
         self.state().parked_retry = None;
     }
 
-    /// Commit one request (TS `finishRequest`).
+    /// Commit one request (TS `finishRequest`). A finished request is never
+    /// re-sent under its id: a retry of a completed reply (an incomplete
+    /// reply the turn runner rejected) mints a fresh id, so a gateway that
+    /// honors the idempotency key cannot replay the rejected reply. The id
+    /// stays the last turn's id for mid-turn child spawns.
     pub(crate) fn finish_request(&self, request_id: &str) {
         let mut state = self.state();
+        if let Some(turn) = state
+            .last_turn
+            .as_mut()
+            .filter(|turn| turn.request_id == request_id)
+        {
+            turn.fingerprint = None;
+        }
         self.append(
             &mut state,
             &SemanticEdgeLedgerEvent::RequestFinished {
@@ -336,6 +414,41 @@ impl SemanticEdgeRecorder {
             },
         );
     }
+
+    /// The parent cancelled a child mid-run (nano-rlm #202's
+    /// `recordSubagentCancel`, the cancel twin of a spawn: an action the
+    /// PARENT took): a parent -> child cancel line anchored to the
+    /// parent's last request (the cancelling turn) and naming the
+    /// parent-side action in `reason` — a delete, a user cancel, or the
+    /// session-kill close walk; a daemon lifecycle close (Shutdown/
+    /// Replaced) never reaches here (it is not a parent action, so its
+    /// line would mislabel the run). Recorded at most once per child
+    /// across resumes. `None` anchors to nothing — a recorder with no
+    /// live request (no turn ever started, or the ledger disabled)
+    /// records nothing: an absent edge beats a wrong one.
+    pub fn record_child_cancelled(&self, child_session_id: &str, reason: ChildCancelledReason) {
+        let mut state = self.state();
+        let Some(request_id) = state.last_turn.as_ref().map(|turn| turn.request_id.clone()) else {
+            return;
+        };
+        if state.cancelled_children.contains(child_session_id) {
+            return;
+        }
+        let recorded = self.append(
+            &mut state,
+            &SemanticEdgeLedgerEvent::ChildCancelled {
+                session_id: self.session_id.clone(),
+                child_session_id: child_session_id.to_string(),
+                request_id,
+                reason,
+            },
+        );
+        if recorded {
+            state
+                .cancelled_children
+                .insert(child_session_id.to_string());
+        }
+    }
 }
 
 /// The last `request_finished` in a ledger: the parent's read of a child's
@@ -343,6 +456,16 @@ impl SemanticEdgeRecorder {
 /// `child.semanticEdges.lastCommittedRequestId`), through the same parser
 /// the recorder replays with. A missing ledger, a torn final line, or a
 /// corrupt read yields `None` — an absent edge beats a wrong one.
+/// Read every committed ledger event from disk. Missing, torn, or corrupt
+/// files degrade to an empty list rather than breaking export.
+#[must_use]
+pub fn read_ledger_events(ledger_path: &Path) -> Vec<SemanticEdgeLedgerEvent> {
+    match ledger::read_events(ledger_path) {
+        Ok(Some(events)) => events,
+        Ok(None) | Err(_) => Vec::new(),
+    }
+}
+
 #[must_use]
 pub fn last_committed_request_id(ledger_path: &Path) -> Option<String> {
     match ledger::read_events(ledger_path) {
@@ -377,8 +500,10 @@ fn append_locked(
 }
 
 /// Fold one event back into the in-memory state (TS `_replay`): restores
-/// turn attribution and compaction epochs after a resume.
+/// turn attribution and compaction epochs after a resume, and retains the
+/// event stream for in-memory edge export.
 fn replay_event(state: &mut RecorderState, session_id: &str, event: &SemanticEdgeLedgerEvent) {
+    state.events.push(event.clone());
     match event {
         // Restores spawn attribution after resume; the fingerprint is
         // unknowable on disk, so a replayed turn is never reused as a
@@ -400,6 +525,17 @@ fn replay_event(state: &mut RecorderState, session_id: &str, event: &SemanticEdg
         } if event_session_id == session_id => {
             state.open_compactions.insert(compaction_id.clone());
         }
+        // Restores the at-most-once cancel claim after a resume: a
+        // reopen must not append a second cancel line for a child the
+        // pre-restart session already cancelled.
+        SemanticEdgeLedgerEvent::ChildCancelled {
+            session_id: event_session_id,
+            child_session_id,
+            request_id: _,
+            reason: _,
+        } if event_session_id == session_id => {
+            state.cancelled_children.insert(child_session_id.clone());
+        }
         SemanticEdgeLedgerEvent::CompactionFinished {
             compaction_id,
             status,
@@ -416,6 +552,7 @@ fn replay_event(state: &mut RecorderState, session_id: &str, event: &SemanticEdg
         | SemanticEdgeLedgerEvent::SessionRegistered { .. }
         | SemanticEdgeLedgerEvent::CompactionBegun { .. }
         | SemanticEdgeLedgerEvent::ChildReturned { .. }
+        | SemanticEdgeLedgerEvent::ChildCancelled { .. }
         | SemanticEdgeLedgerEvent::Unknown => {}
     }
 }

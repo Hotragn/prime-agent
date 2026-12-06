@@ -1,9 +1,12 @@
 //! Parsing of ipython execution `details` for the cell card: the
 //! details record, the background-shell handle repr, literal shell
-//! launches, and the edit-confirmation and agent-message-receipt
-//! suppressions.
+//! launches, the transcript reads, the inbox messages, and the
+//! edit-confirmation and agent-message-receipt suppressions.
 
-use serde_json::Value;
+use pa_types::inbox_notice::{custom_type_for_inbox_class, INBOX_CLASS_AGENT_MESSAGE};
+use serde_json::{json, Value};
+
+use crate::chat::ChatEntry;
 
 /// Parsed `details` of one ipython execution result.
 pub(crate) struct IpythonDetails {
@@ -18,6 +21,10 @@ pub(crate) struct IpythonDetails {
     pub(crate) diffs: Vec<Value>,
     pub(crate) sent_agent_messages: Vec<Value>,
     pub(crate) bash_commands: Option<BashCommands>,
+    pub(crate) transcript_reads: Vec<TranscriptRead>,
+    /// The messages the cell's `rlm.inbox.read` calls returned, decoded as
+    /// the transcript rows they replaced.
+    pub(crate) inbox_messages: Vec<ChatEntry>,
 }
 
 pub(crate) struct IpythonError {
@@ -47,6 +54,75 @@ fn read_bash_commands(value: &Value) -> Option<BashCommands> {
             .as_u64()
             .and_then(|lines| usize::try_from(lines).ok())?,
     })
+}
+
+/// One `transcriptReads` record: what one `rlm.session.messages` read returned.
+pub(crate) struct TranscriptRead {
+    returned: u64,
+    first: Option<u64>,
+    total: u64,
+    roles: Vec<String>,
+    /// The family member whose transcript was read; `None` for the session's own.
+    agent: Option<String>,
+}
+
+impl TranscriptRead {
+    fn parse(value: &Value) -> Option<TranscriptRead> {
+        Some(TranscriptRead {
+            returned: value.get("returned")?.as_u64()?,
+            first: value.get("first").and_then(Value::as_u64),
+            total: value.get("total")?.as_u64()?,
+            roles: value
+                .get("roles")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            agent: value
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+}
+
+/// The card row for a cell's reads: `read 5 messages (role user) #12–#16 of 17`
+/// for one read, `read 13 messages in 3 reads` for several. Reads of one family
+/// member's transcript name it: `read 10 messages from worker-a #0–#9 of 40`.
+pub(crate) fn transcript_reads_summary(reads: &[TranscriptRead]) -> Option<String> {
+    let plural =
+        |count: u64, noun: &str| format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
+    let agent = reads.first()?.agent.as_deref();
+    let from = agent
+        .filter(|_| reads.iter().all(|read| read.agent.as_deref() == agent))
+        .map(|agent| format!(" from {agent}"))
+        .unwrap_or_default();
+    match reads {
+        [read] => {
+            let roles = (read.roles != ["*"]).then(|| format!(" (role {})", read.roles.join("|")));
+            let range = read.first.filter(|_| read.returned > 0).map(|first| {
+                let last = first + read.returned - 1;
+                if first == last {
+                    format!(" #{first}")
+                } else {
+                    format!(" #{first}\u{2013}#{last}")
+                }
+            });
+            Some(format!(
+                "read {}{from}{}{} of {}",
+                plural(read.returned, "message"),
+                roles.unwrap_or_default(),
+                range.unwrap_or_default(),
+                read.total
+            ))
+        }
+        _ => Some(format!(
+            "read {}{from} in {}",
+            plural(reads.iter().map(|read| read.returned).sum(), "message"),
+            plural(reads.len() as u64, "read")
+        )),
+    }
 }
 
 pub(crate) fn read_error_details(value: &Value) -> Option<IpythonError> {
@@ -86,6 +162,8 @@ impl IpythonDetails {
             diffs: Vec::new(),
             sent_agent_messages: Vec::new(),
             bash_commands: None,
+            transcript_reads: Vec::new(),
+            inbox_messages: Vec::new(),
         };
         let Some(record) = details.as_object() else {
             return empty;
@@ -131,8 +209,44 @@ impl IpythonDetails {
                 .cloned()
                 .unwrap_or_default(),
             bash_commands: record.get("bashCommands").and_then(read_bash_commands),
+            transcript_reads: record
+                .get("transcriptReads")
+                .and_then(Value::as_array)
+                .map(|reads| reads.iter().filter_map(TranscriptRead::parse).collect())
+                .unwrap_or_default(),
+            inbox_messages: record
+                .get("inboxMessages")
+                .and_then(Value::as_array)
+                .map(|messages| messages.iter().flat_map(inbox_message_entries).collect())
+                .unwrap_or_default(),
         }
     }
+}
+
+/// One `rlm.inbox.read` message as the custom row it replaced in the
+/// transcript, decoded by the transcript's own dispatch. A class the
+/// shared class table does not know renders the generic panel under its
+/// class name.
+fn inbox_message_entries(message: &Value) -> Vec<ChatEntry> {
+    let class = message.get("class").and_then(Value::as_str).unwrap_or("");
+    let text = message.get("text").and_then(Value::as_str).unwrap_or("");
+    let mut details = message
+        .get("meta")
+        .filter(|meta| meta.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+    // The agent-message row carries its body in the details.
+    if class == INBOX_CLASS_AGENT_MESSAGE {
+        details["message"] = json!(text);
+    }
+    let custom_type = custom_type_for_inbox_class(class).unwrap_or(class);
+    crate::custom_message::inbox_read_entries(&json!({
+        "role": "custom",
+        "customType": custom_type,
+        "content": text,
+        "details": details,
+        "display": true,
+    }))
 }
 
 /// `formatDuration`: whole `ms` below a second, tenths above.
@@ -172,37 +286,23 @@ pub(crate) fn is_edit_confirmation(text: Option<&str>, diffs: &[Value]) -> bool 
     })
 }
 
-/// One parsed sent agent message (TS `SentAgentMessageDisplay`): the
-/// body text, `delivered` vs `queued`, and the counterpart's display
-/// name (name, then active session id, session id, then `unknown`; the
-/// viewer-relative arrow is the operator's 2026-09-25 directive).
-pub(crate) struct SentAgentMessage {
-    pub(crate) message: String,
-    pub(crate) delivered: bool,
-    pub(crate) counterpart: String,
-}
-
-/// Parse one `sentAgentMessages` entry; `None` on a malformed record
-/// (a missing message or target leaves nothing renderable).
-pub(crate) fn parse_sent_agent_message(value: &Value) -> Option<SentAgentMessage> {
-    let message = value.get("message")?.as_str()?.to_string();
-    let delivered = value.get("deliveryStatus").and_then(Value::as_str) == Some("delivered");
-    let target = value.get("target").unwrap_or(&Value::Null);
-    let counterpart = ["sessionName", "activeSessionId", "sessionId"]
-        .iter()
-        .find_map(|key| {
-            target
-                .get(*key)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|name| !name.trim().is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
-    Some(SentAgentMessage {
-        message,
-        delivered,
-        counterpart,
-    })
+/// True when the cell is nothing but an `rlm.end_turn()` call: an optional
+/// `await`, a trailing `;`, and `#` comments are allowed; any other statement
+/// makes it a real cell.
+pub(crate) fn is_end_turn_cell(code: &str) -> bool {
+    let mut statements = code
+        .lines()
+        .map(|line| line.split_once('#').map_or(line, |(code, _)| code).trim())
+        .filter(|line| !line.is_empty());
+    let Some(statement) = statements.next() else {
+        return false;
+    };
+    let call = statement.trim_end_matches(';').trim_end();
+    let call = call
+        .strip_prefix("await")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(call, str::trim_start);
+    statements.next().is_none() && call == "rlm.end_turn()"
 }
 
 /// True when `text` is the `agent_message.send` receipt dict for one of
@@ -320,47 +420,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_sent_agent_message_shapes() {
-        let delivered = parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_1",
-            "message": "Ping.",
-            "deliveryStatus": "delivered",
-            "receiverRole": "parent",
-            "target": { "activeSessionId": "a1", "sessionId": "s1", "sessionName": "Worker" },
-        }))
-        .expect("delivered receipt");
-        assert!(delivered.delivered);
-        assert_eq!(delivered.message, "Ping.");
-        assert_eq!(delivered.counterpart, "Worker");
-        let by_active = parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_2",
-            "message": "Ping.",
-            "deliveryStatus": "queued",
-            "receiverRole": "sibling",
-            "target": { "activeSessionId": "a1", "sessionId": "s1" },
-        }))
-        .expect("queued receipt");
-        assert!(!by_active.delivered);
-        assert_eq!(by_active.counterpart, "a1");
-        let by_session = parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_3",
-            "message": "Ping.",
-            "deliveryStatus": "queued",
-            "target": { "sessionId": "s1" },
-        }))
-        .expect("bare target");
-        assert_eq!(by_session.counterpart, "s1");
-        let unknown = parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_4",
-            "message": "Ping.",
-            "deliveryStatus": "queued",
-        }))
-        .expect("missing target falls back to unknown");
-        assert_eq!(unknown.counterpart, "unknown");
-        assert!(parse_sent_agent_message(&serde_json::json!({
-            "id": "agentmsg_5",
-            "deliveryStatus": "delivered",
-        }))
-        .is_none());
+    fn every_inbox_class_reads_back_as_a_dedicated_row() {
+        // A class the table routes must never fall through to the
+        // always-expanded generic panel inside the reading cell's card.
+        for (class, _) in pa_types::inbox_notice::INBOX_CLASS_CUSTOM_TYPES {
+            let entries = inbox_message_entries(&json!({
+                "id": "inbox-1", "class": class, "arrivedAtMs": 1, "text": "body",
+                "meta": { "id": "agentmsg_1" },
+            }));
+            assert!(
+                !entries.is_empty()
+                    && !entries
+                        .iter()
+                        .any(|entry| matches!(entry, ChatEntry::CustomPanel(_))),
+                "{class}: {entries:?}"
+            );
+        }
+    }
+
+    /// The cell can emit any inbox-message display: a non-object `meta`
+    /// decodes like a missing one instead of panicking the card.
+    #[test]
+    fn inbox_message_with_non_object_meta_decodes_like_a_missing_one() {
+        let without_meta = serde_json::json!({ "class": "agent-message", "text": "Done." });
+        let mut string_meta = without_meta.clone();
+        string_meta["meta"] = serde_json::json!("oops");
+        assert_eq!(
+            inbox_message_entries(&string_meta),
+            inbox_message_entries(&without_meta)
+        );
     }
 }

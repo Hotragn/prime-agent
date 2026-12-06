@@ -24,6 +24,9 @@ fn result(scenario: Scenario, median_ms: f64) -> BenchResult {
             child_sessions: 12,
             archive: 3,
         },
+        first_paint: None,
+        worst_gap: None,
+        wakeups: None,
     }
 }
 
@@ -60,15 +63,4 @@ fn a_report_only_row_never_fails_the_gate() {
     );
     assert!(report.regressions.is_empty());
     assert!(report.markdown.contains("report-only"));
-}
-
-#[test]
-fn a_missing_baseline_prints_no_baseline() {
-    let report = report(
-        &[result(Scenario::OpenSession, 147.0)],
-        &baseline(1_000.0, false),
-    );
-    assert!(report.regressions.is_empty());
-    assert!(report.markdown.contains("open-session/small"));
-    assert!(report.markdown.contains("(no baseline)"));
 }

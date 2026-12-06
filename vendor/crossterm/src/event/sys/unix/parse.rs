@@ -74,6 +74,7 @@ pub(crate) fn parse_event(
                         }
                     }
                     b'[' => parse_csi(buffer),
+                    b']' => parse_osc_program_status_reply(buffer, input_available),
                     b'\x1B' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))),
                     _ => parse_event(&buffer[1..], input_available).map(|event_option| {
                         event_option.map(|event| {
@@ -211,6 +212,78 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
     };
 
     Ok(input_event.map(InternalEvent::Event))
+}
+
+/// Prime Agent patch: the OSC 7501 detection reply's fixed head.
+const PROGRAM_STATUS_REPLY_HEAD: &[u8] = b"\x1B]7501;";
+/// The protocol's cap on a whole sequence, OSC through ST: a reply that never
+/// terminates is dropped instead of swallowing the keys typed after it.
+const PROGRAM_STATUS_SEQUENCE_MAX: usize = 4096;
+
+/// Prime Agent patch: the OSC 7501 (Program Status Protocol) detection reply
+/// `ESC ] 7501 ; ? [: key=value]* ST`, with ST as `ESC \` or BEL.
+/// Unrecognized pairs are ignored and whitespace around keys and values is
+/// removed (the protocol's syntax). Any other `ESC ]` stays upstream's Alt+]
+/// key.
+fn parse_osc_program_status_reply(
+    buffer: &[u8],
+    input_available: bool,
+) -> io::Result<Option<InternalEvent>> {
+    assert!(buffer.starts_with(&[b'\x1B', b']'])); // ESC ]
+
+    if buffer.len() <= PROGRAM_STATUS_REPLY_HEAD.len() {
+        if PROGRAM_STATUS_REPLY_HEAD.starts_with(buffer) && (buffer.len() > 2 || input_available)
+        {
+            return Ok(None);
+        }
+        return Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+            KeyCode::Char(']'),
+            KeyModifiers::ALT,
+        )))));
+    }
+    if !buffer.starts_with(PROGRAM_STATUS_REPLY_HEAD) {
+        return Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+            KeyCode::Char(']'),
+            KeyModifiers::ALT,
+        )))));
+    }
+    if buffer.len() > PROGRAM_STATUS_SEQUENCE_MAX {
+        return Err(could_not_parse_event_error());
+    }
+    let body = match &buffer[PROGRAM_STATUS_REPLY_HEAD.len()..] {
+        [body @ .., b'\x07'] | [body @ .., b'\x1B', b'\\'] => body,
+        [.., b'\x1B'] => return Ok(None),
+        [.., b'\x1B', _] => return Err(could_not_parse_event_error()),
+        _ => return Ok(None),
+    };
+    let body = std::str::from_utf8(body).map_err(|_| could_not_parse_event_error())?;
+    let mut pairs = body.split(':');
+    if pairs.next().map(str::trim) != Some("?") {
+        return Err(could_not_parse_event_error());
+    }
+    let mut support = crate::terminal::ProgramStatusSupport {
+        states: None,
+        kinds: None,
+    };
+    for pair in pairs {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let list = Some(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect(),
+        );
+        match key.trim() {
+            "states" => support.states = list,
+            "kinds" => support.kinds = list,
+            _ => {}
+        }
+    }
+    Ok(Some(InternalEvent::ProgramStatusSupport(support)))
 }
 
 pub(crate) fn next_parsed<T>(iter: &mut dyn Iterator<Item = &str>) -> io::Result<T>
@@ -881,6 +954,79 @@ pub(crate) fn parse_utf8_char(buffer: &[u8]) -> io::Result<Option<char>> {
     }
 }
 
+/// Byte-level dedup for terminals that report one unmodified printable
+/// keypress twice: first as `CSI <codepoint>u`, then again as the raw
+/// UTF-8 character.
+///
+/// Both encodings parse into the same unmodified `KeyCode::Char` press,
+/// so the twin is only distinguishable here, before the raw byte
+/// sequences become `KeyEvent`s. This tracks the last emitted unmodified
+/// `CSI <cp>u` and drops one matching single-character sequence that
+/// follows it inside the dedup window. `Parser::advance` feeds it every
+/// completed sequence via [`push_sequence`](Self::push_sequence) and
+/// clears it on parse errors via [`reset`](Self::reset).
+#[derive(Debug, Default)]
+pub(crate) struct KittyPrintableDedup {
+    pending: Option<(u32, std::time::Instant)>,
+}
+
+/// A raw twin arrives adjacent to its CSI-u report; the same character
+/// arriving later is real input, not a duplicate report.
+const KITTY_PRINTABLE_DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_millis(25);
+
+impl KittyPrintableDedup {
+    /// Observe one completed input sequence (the exact bytes that parsed
+    /// into an event). Returns `false` when the sequence is the raw twin
+    /// of an armed `CSI <cp>u` press and its event must be dropped. Every
+    /// non-arming sequence clears the pending state, so at most one twin
+    /// drops per CSI-u report.
+    pub(crate) fn push_sequence(&mut self, sequence: &[u8]) -> bool {
+        if let Some(codepoint) = parse_unmodified_kitty_printable_codepoint(sequence) {
+            self.pending = Some((codepoint, std::time::Instant::now()));
+            return true;
+        }
+        let emit = !self.is_raw_twin(sequence);
+        self.pending = None;
+        emit
+    }
+
+    /// Clear pending state after a parse failure.
+    pub(crate) fn reset(&mut self) {
+        self.pending = None;
+    }
+
+    fn is_raw_twin(&self, sequence: &[u8]) -> bool {
+        match self.pending {
+            Some((codepoint, armed_at)) if armed_at.elapsed() <= KITTY_PRINTABLE_DEDUP_WINDOW => {
+                raw_char_codepoint(sequence) == Some(codepoint)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Extract the codepoint from an unmodified `CSI <cp>u` report: ASCII
+/// digits only, with no `;` modifier/event-type or `:` alternate-key
+/// section. Control codepoints below 32 never arm.
+fn parse_unmodified_kitty_printable_codepoint(sequence: &[u8]) -> Option<u32> {
+    let digits = sequence.strip_prefix(b"\x1B[")?.strip_suffix(b"u")?;
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let codepoint = digits.iter().try_fold(0u32, |acc, byte| {
+        acc.checked_mul(10)?.checked_add(u32::from(*byte - b'0'))
+    })?;
+    (codepoint >= 32).then_some(codepoint)
+}
+
+/// Extract the codepoint of a single-character UTF-8 raw sequence.
+fn raw_char_codepoint(sequence: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(sequence).ok()?;
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(u32::from(ch))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::event::{KeyEventState, KeyModifiers, MouseButton, MouseEvent};
@@ -931,6 +1077,53 @@ mod tests {
                 KeyModifiers::ALT | KeyModifiers::CONTROL
             )))),
         );
+    }
+
+    #[test]
+    fn test_program_status_detection_reply() {
+        let base = b"\x1B]7501;?\x1B\\";
+        // Every partial reply waits for more bytes: none of it becomes a key.
+        for end in 2..base.len() {
+            assert_eq!(parse_event(&base[..end], true).unwrap(), None);
+        }
+        assert_eq!(
+            parse_event(base, false).unwrap(),
+            Some(InternalEvent::ProgramStatusSupport(
+                crate::terminal::ProgramStatusSupport {
+                    states: None,
+                    kinds: None,
+                }
+            )),
+        );
+        assert_eq!(
+            parse_event(
+                b"\x1B]7501; ? : states=idle, working,done : future=1 : kinds=permission\x07",
+                false
+            )
+            .unwrap(),
+            Some(InternalEvent::ProgramStatusSupport(
+                crate::terminal::ProgramStatusSupport {
+                    states: Some(vec!["idle".into(), "working".into(), "done".into()]),
+                    kinds: Some(vec!["permission".into()]),
+                }
+            )),
+        );
+        // A 7501 sequence that is not the detection reply, and one that never
+        // terminates within the protocol's size cap, are dropped.
+        assert!(parse_event(b"\x1B]7501;state=idle\x1B\\", false).is_err());
+        let mut unterminated = b"\x1B]7501;?:states=".to_vec();
+        unterminated.resize(PROGRAM_STATUS_SEQUENCE_MAX + 1, b'a');
+        assert!(parse_event(&unterminated, true).is_err());
+    }
+
+    #[test]
+    fn test_alt_right_bracket_is_not_a_program_status_reply() {
+        let alt_bracket = Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+            KeyCode::Char(']'),
+            KeyModifiers::ALT,
+        ))));
+        assert_eq!(parse_event(b"\x1B]", false).unwrap(), alt_bracket);
+        assert_eq!(parse_event(b"\x1B]x", true).unwrap(), alt_bracket);
     }
 
     #[test]
@@ -1549,5 +1742,95 @@ mod tests {
                 KeyEventKind::Release,
             )))),
         );
+    }
+
+    #[test]
+    fn kitty_printable_dedup_drops_raw_twin_of_csi_u_report() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+        assert!(!dedup.push_sequence(b"a"));
+        // Pending is consumed after dropping one twin, so a subsequent raw char emits.
+        assert!(dedup.push_sequence(b"a"));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_keeps_raw_doubled_characters() {
+        for sample in ["--version", "~/a//b", "will", "coffee", "aaaa", "1,000,000"] {
+            let mut dedup = KittyPrintableDedup::default();
+            for ch in sample.chars() {
+                let mut buf = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut buf).as_bytes();
+                assert!(
+                    dedup.push_sequence(bytes),
+                    "raw char {ch:?} in {sample:?} must not be dropped"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_printable_dedup_keeps_consecutive_csi_u_reports() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_keeps_twin_after_window_expires() {
+        let mut dedup = KittyPrintableDedup::default();
+        dedup.pending = Some((
+            u32::from('a'),
+            std::time::Instant::now() - std::time::Duration::from_millis(50),
+        ));
+        assert!(dedup.push_sequence(b"a"));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_ignores_modified_typed_control_and_alternate_csi_u() {
+        for non_arming in [
+            &b"\x1B[97;5u"[..],
+            &b"\x1B[97;1:3u"[..],
+            &b"\x1B[13u"[..],
+            &b"\x1B[97:98u"[..],
+            &b"\x1B[u"[..],
+        ] {
+            let mut dedup = KittyPrintableDedup::default();
+            assert!(dedup.push_sequence(non_arming));
+            assert!(dedup.push_sequence(b"a"));
+        }
+    }
+
+    #[test]
+    fn kitty_printable_dedup_matches_del_and_multibyte_utf8_twins() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[127u"));
+        assert!(!dedup.push_sequence(b"\x7F"));
+
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[233u"));
+        assert!(!dedup.push_sequence("é".as_bytes()));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_clears_pending_on_other_sequences_and_reset() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+        assert!(dedup.push_sequence(b"\x1B[B"));
+        assert!(dedup.push_sequence(b"a"));
+
+        assert!(dedup.push_sequence(b"\x1B[98u"));
+        assert!(dedup.push_sequence(b"a"));
+        assert!(dedup.push_sequence(b"b"));
+
+        assert!(dedup.push_sequence(b"\x1B[99u"));
+        dedup.reset();
+        assert!(dedup.push_sequence(b"c"));
+    }
+
+    #[test]
+    fn kitty_printable_dedup_rejects_multi_character_raw_sequences() {
+        let mut dedup = KittyPrintableDedup::default();
+        assert!(dedup.push_sequence(b"\x1B[97u"));
+        assert!(dedup.push_sequence(b"ab"));
     }
 }

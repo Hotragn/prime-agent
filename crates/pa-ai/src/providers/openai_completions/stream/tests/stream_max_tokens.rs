@@ -1,9 +1,6 @@
-//! The #755 output-budget wire pins: the request body's output budget
-//! carries an explicitly configured `maxTokens` unchanged, a catalog
-//! value stays capped at the default 32000 ceiling, and a model with no
-//! declared max output sends no budget field at all (issue #755's
-//! captured bodies; the TS fix PR's `max-tokens.test.ts` behavior, pinned
-//! at the provider wire instead of the option assembly).
+//! The #755 output-budget wire pin: the request body carries an explicitly
+//! configured `maxTokens` unchanged (issue #755's captured bodies; the TS
+//! fix PR's `max-tokens.test.ts` behavior, pinned at the provider wire).
 
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -12,7 +9,14 @@ use std::sync::{Arc, Mutex};
 /// models.json with `"maxTokens": 131072` and the OpenAI-completions
 /// compat the captured bodies show). The `maxTokensExplicit` flag is what
 /// the models.json parse attaches to a configured value.
-fn glm_model(max_tokens: u64, explicit: bool) -> Value {
+fn glm_model() -> Value {
+    glm_model_at(131_072, true)
+}
+
+/// A GLM fixture with an explicit output ceiling and explicitness flag
+/// (discussion [#4104](https://github.com/PrimeIntellect-ai/prime-agent/discussions/4104):
+/// the `DeepSeek` shape advertises 8 192).
+fn glm_model_at(max_tokens: u64, explicit: bool) -> Value {
     json!({
         "id": "glm-5.2", "name": "GLM 5.2", "api": "openai-completions",
         "provider": "glm-h200", "reasoning": true, "input": ["text"],
@@ -143,25 +147,71 @@ async fn an_explicitly_configured_max_tokens_reaches_the_wire_unchanged() {
     // Issue #755's exact configuration: a models.json entry asking for
     // `"maxTokens": 131072`. The configured cap reaches the provider
     // unchanged — the captured body must not show the silent 32000.
-    let body = wire_body_for(glm_model(131_072, true)).await;
+    let body = wire_body_for(glm_model()).await;
     assert_eq!(body["max_tokens"], json!(131_072));
 }
 
-#[tokio::test]
-async fn a_catalog_model_stays_capped_at_the_default_output_ceiling() {
-    // The untouched default: a catalog model's declared maxTokens is a
-    // ceiling the request clamps to 32000 (TS `DEFAULT_MAX_OUTPUT_TOKENS`)
-    // — most catalog models declare far more than a turn needs, so their
-    // request size must not change.
-    let body = wire_body_for(glm_model(131_072, false)).await;
-    assert_eq!(body["max_tokens"], json!(32_000));
+/// Stream one minimal completion through the facade (`stream_simple`, the
+/// seam every request crosses) with an explicit per-request output budget
+/// and return the JSON body the provider put on the wire.
+async fn facade_wire_body_for(model: Value, max_tokens: u64) -> Value {
+    let body = sse_body(&[json!({
+        "id": "m", "object": "chat.completion.chunk", "model": model["id"],
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+    })]);
+    let (addr, captured) = serve_sse_capturing(body).await;
+    let mut model = model;
+    model["baseUrl"] = json!(format!("http://{addr}"));
+    let model: Model = serde_json::from_value(model).unwrap();
+    let simple = crate::types::SimpleStreamOptions {
+        base: crate::types::StreamOptions {
+            api_key: Some("test".into()),
+            max_tokens: Some(max_tokens),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut reader = crate::stream_simple(
+        &model,
+        &Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        },
+        Some(simple),
+    )
+    .unwrap();
+    loop {
+        match reader.next_event().await.unwrap() {
+            AssistantMessageEvent::Done { .. } => break,
+            AssistantMessageEvent::Error { error, .. } => {
+                panic!("stream failed: {:?}", error.error_message)
+            }
+            _ => {}
+        }
+    }
+    let request = captured.lock().unwrap().clone();
+    request_body_json(&request)
 }
 
 #[tokio::test]
-async fn a_model_without_max_tokens_sends_no_output_budget() {
-    // A model that declares no max output (0) sends neither budget field:
-    // the provider defaults server-side.
-    let body = wire_body_for(glm_model(0, false)).await;
-    assert!(body.get("max_tokens").is_none());
-    assert!(body.get("max_completion_tokens").is_none());
+async fn an_excessive_request_budget_clamps_to_the_advertised_max_tokens() {
+    // Discussion #4104: a DeepSeek-style catalog entry advertising an
+    // 8 192 output ceiling. A per-request budget above it (the compaction
+    // summary's `0.8 x reserveTokens`, a pinned turn budget) fails
+    // provider validation with a HarnessError, so the facade clamps the
+    // budget to the advertised ceiling before the request leaves.
+    let body = facade_wire_body_for(glm_model_at(8_192, false), 32_000).await;
+    assert_eq!(body["max_tokens"], json!(8_192));
+    // The catalog default (min(model maxTokens, 32000)) is already at or
+    // below the ceiling: an unset budget sends at most the ceiling.
+    let body = wire_body_for(glm_model_at(8_192, false)).await;
+    assert_eq!(body["max_tokens"], json!(8_192));
+    // A request below the ceiling is never raised to it.
+    let body = facade_wire_body_for(glm_model_at(8_192, false), 4_096).await;
+    assert_eq!(body["max_tokens"], json!(4_096));
+    // A model declaring no max output leaves the request alone.
+    let body = facade_wire_body_for(glm_model_at(0, false), 32_000).await;
+    assert_eq!(body["max_tokens"], json!(32_000));
 }

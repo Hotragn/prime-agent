@@ -2,12 +2,13 @@
 //! handlers, the stale-id binding and rebind seam, and the saved-row
 //! builders.
 use super::{
-    anyhow, bail, join_all, json, list_sessions, mpsc, name_unavailable_error, paths,
-    reservation_key, response_failure, response_line, response_success, subscribers, Arc,
-    DaemonCommand, DaemonResponse, DaemonSessionLifecycle, NameScope, Outbound, Path, PathBuf,
-    ResidentWorker, Result, RouteAdmission, Supervisor, Value, ROUTE_TIMEOUT_MS,
+    anyhow, bail, join_all, json, mpsc, name_unavailable_error, paths, reservation_key,
+    response_failure, response_line, response_success, subscribers, Arc, DaemonCommand,
+    DaemonResponse, DaemonSessionLifecycle, NameScope, Outbound, Path, PathBuf, ResidentWorker,
+    Result, RosterFamilySeedOwner, RouteAdmission, Supervisor, Value, ROUTE_TIMEOUT_MS,
     SUMMARY_TIMEOUT_MS,
 };
+use crate::session_scan::list_sessions_with;
 
 /// One spawn-name reservation held across a fresh-launch create (TS #2396): the only
 /// cross-create serializer for a same-name admission.
@@ -113,7 +114,7 @@ impl Supervisor {
         }
         // Only a connected resident rebinds: one mid-teardown would answer the
         // not-connected error instead of the unknown-session failure the client can act on.
-        if resident.cmd_tx.lock().await.is_none() {
+        if !resident.route_state().connected {
             return None;
         }
         // Only a session-ready resident rebinds: a replacement's command channel exists
@@ -126,7 +127,8 @@ impl Supervisor {
     }
 
     /// `list_saved_sessions`: stream `session_list_item`/`session_list_progress` events,
-    /// then a final response with the full saved-session rows.
+    /// then a final response with the walked rows, the files left after them
+    /// (`remaining`), and the `nextCursor` that resumes the walk.
     pub(super) async fn handle_saved_session_list(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -138,6 +140,8 @@ impl Supervisor {
             session_dir,
             active_session_id,
             scope,
+            limit,
+            cursor,
             ..
         } = command
         else {
@@ -209,15 +213,34 @@ impl Supervisor {
         let scan_command_id = command_id.to_string();
         let scan_active_session_id = active_session_id.clone();
         let scan_cwd = cwd.clone();
+        let agent_dir = self.options.agent_dir.clone();
+        let cursor = cursor.clone();
+        let limit = limit.map(|limit| limit as usize);
+        let usage = Arc::clone(&self.usage_ledger);
         let scan = tokio::task::spawn_blocking(move || {
+            let persistent_shells =
+                crate::persistent_shells::live_shell_rows_by_session(&agent_dir);
+            // The factory is opt-in: while it stays off, no row counts stored specs.
+            let factory_lane = crate::factory_activity::factory_lane_enabled(&agent_dir);
+            let mut factory_specs = std::collections::HashMap::new();
             let mut file_total = 0usize;
-            let infos = crate::session_scan::list_sessions_with(&dir, |index, total, info| {
+            let mut moved = Vec::new();
+            let page = list_sessions_with(&dir, cursor.as_deref(), limit, |index, total, info| {
                 file_total = total;
                 if scope_current && info.cwd != scan_cwd {
                     // The row is out of scope, but the scan itself goes on.
                     return true;
                 }
-                let row = saved_session_row(info);
+                if factory_lane {
+                    count_factory_specs(info, &mut factory_specs);
+                }
+                // A family that ran without this supervisor (print mode, an
+                // older build) reconciles before its row is stamped.
+                match usage.reconcile_family(&info.path) {
+                    Ok(sessions) => moved.extend(sessions),
+                    Err(error) => eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}"),
+                }
+                let row = saved_session_row(info, &persistent_shells, &factory_specs, &usage);
                 let mut item = json!({
                     "id": scan_command_id,
                     "type": "session_list_item",
@@ -256,22 +279,37 @@ impl Supervisor {
                     }
                 }
             });
-            (infos, file_total)
+            (
+                page,
+                file_total,
+                persistent_shells,
+                factory_specs,
+                factory_lane,
+                moved,
+            )
         });
-        let (mut infos, file_total) = match scan.await {
-            Ok(scanned) => scanned,
-            Err(error) => {
-                return vec![response_line(&response_failure(
-                    Some(command_id),
-                    "list_saved_sessions",
-                    &format!("the saved-session scan failed: {error}"),
-                    None,
-                ))];
-            }
-        };
+        let (page, file_total, persistent_shells, mut factory_specs, factory_lane, moved) =
+            match scan.await {
+                Ok(scanned) => scanned,
+                Err(error) => {
+                    return vec![response_line(&response_failure(
+                        Some(command_id),
+                        "list_saved_sessions",
+                        &format!("the saved-session scan failed: {error}"),
+                        None,
+                    ))];
+                }
+            };
+        // The reconciled families' roster rows follow the ledger.
+        self.push_spend(&moved);
         // The scan's parse trees folded and freed inside the blocking task; return their
         // arena high-water to the OS at the phase boundary (live cache untouched).
         pa_types::memory_release::trim_freed_heap();
+        let crate::session_scan::SessionPage {
+            mut infos,
+            remaining,
+            next_cursor,
+        } = page;
         // The current-cwd scope keeps only the session's own rows in the terminal
         // array: the response is the authoritative catalog.
         if scope_current {
@@ -323,8 +361,22 @@ impl Supervisor {
             .map(crate::rlm_roster::passive_child_info)
             .filter(|info| !scope_current || info.cwd == cwd)
             .collect();
+        if factory_lane {
+            match stored_factory_specs(merged.clone()).await {
+                Ok(specs) => factory_specs.extend(specs),
+                Err(error) => {
+                    return vec![response_line(&response_failure(
+                        Some(command_id),
+                        "list_saved_sessions",
+                        &format!("{error:#}"),
+                        None,
+                    ))]
+                }
+            }
+        }
         for info in &merged {
-            let row = saved_session_row(info);
+            let row =
+                saved_session_row(info, &persistent_shells, &factory_specs, &self.usage_ledger);
             let mut item = json!({
                 "id": command_id,
                 "type": "session_list_item",
@@ -337,23 +389,6 @@ impl Supervisor {
             let _ = stream.send((vec![Outbound::Line(item)], false)).await;
         }
         infos.append(&mut merged);
-        // Every row carries its tombstoned descendants' spend, attached by canonical
-        // parent path so the rollup bills deleted subagents to the parent that spent them.
-        match ledger.deleted_descendant_usage_by_parent() {
-            Ok(bucket) => {
-                for info in &mut infos {
-                    let path = crate::lease::canonical_session_path(&info.path)
-                        .to_string_lossy()
-                        .to_string();
-                    info.deleted_descendant_usage = bucket.get(&path).cloned();
-                }
-            }
-            Err(error) => {
-                self.log_line(&format!(
-                    "Could not attach deleted-descendant usage: {error:#}"
-                ));
-            }
-        }
         // The scan's completion marker: the progress counts DIRECTORY entries while rows
         // only stream for valid files, so the last progress can land short of the total; a
         // consumer waiting for `loaded == total` observes completion on the final frame.
@@ -373,11 +408,20 @@ impl Supervisor {
         // The streamed rows already reached the client; the terminal response is
         // the authoritative array (the scan never re-orders after streaming).
         let mut lines = Vec::new();
-        let sessions: Vec<Value> = infos.iter().map(saved_session_row).collect();
+        let sessions: Vec<Value> = infos
+            .iter()
+            .map(|info| {
+                saved_session_row(info, &persistent_shells, &factory_specs, &self.usage_ledger)
+            })
+            .collect();
+        let mut data = json!({ "sessions": sessions, "remaining": remaining });
+        if let Some(next_cursor) = next_cursor {
+            data["nextCursor"] = json!(next_cursor);
+        }
         lines.push(response_line(&response_success(
             Some(command_id),
             "list_saved_sessions",
-            Some(json!({ "sessions": sessions })),
+            Some(data),
         )));
         // Telemetry: how many served rows carry a usage summary (a count only,
         // never session payload).
@@ -408,22 +452,22 @@ impl Supervisor {
             // TS `buildSessionList` order: saved rows (resident ones replaced in place by
             // their live summary), then passive children, then resident-only rows.
             let mut residents = Vec::new();
-            let mut resident_roots = Vec::new();
+            let mut resident_files = Vec::new();
             for resident in self.registry.list().await {
                 let descriptor = resident.descriptor.lock().await;
                 if let Some(session_file) = &descriptor.session_file {
                     residents.push(Arc::clone(&resident));
                     // Resident roots carry their active session id so passive children of a
                     // resident parent report parentActiveSessionId.
-                    resident_roots.push((
-                        session_file.clone(),
-                        descriptor.root_active_session_id.clone(),
-                    ));
+                    resident_files.push(super::known_sessions::ResidentFile {
+                        session_file: PathBuf::from(session_file),
+                        active_session_id: descriptor.root_active_session_id.clone(),
+                    });
                 }
             }
-            let summaries_by_resident = self.worker_summaries(&residents).await;
-            let ledger = match self.rlm_spawn_ledger_for(session_dir.as_deref()).await {
-                Ok(ledger) => ledger,
+            let mut resident_summaries = self.worker_summaries(&residents).await;
+            let roots = match self.known_session_roots(dir, resident_files, false).await {
+                Ok(roots) => roots,
                 Err(error) => {
                     return response_failure(
                         Some(&command_id),
@@ -433,72 +477,11 @@ impl Supervisor {
                     );
                 }
             };
-            let scan = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
-                let mut infos = list_sessions(&dir);
-                if let Some(cwd) = &cwd {
-                    infos.retain(|info| info.cwd == *cwd);
-                }
-                let mut resident_by_file: Vec<ResidentRoot> = Vec::new();
-                for ((session_file, active_session_id), summary) in
-                    resident_roots.into_iter().zip(summaries_by_resident)
-                {
-                    resident_by_file.push(ResidentRoot {
-                        session_file: crate::lease::canonical_session_path(Path::new(
-                            &session_file,
-                        )),
-                        summary,
-                        active_session_id: Some(active_session_id),
-                    });
-                }
-                let mut summaries = Vec::new();
-                let mut roots: Vec<crate::rlm_roster::RosterWalkRoot> = Vec::new();
-                for info in &infos {
-                    roots.push(crate::rlm_roster::RosterWalkRoot {
-                        session_file: info.path.clone(),
-                        active_session_id: None,
-                    });
-                    let canonical = crate::lease::canonical_session_path(&info.path);
-                    let resident = resident_by_file
-                        .iter()
-                        .position(|root| root.session_file == canonical)
-                        .map(|at| resident_by_file.swap_remove(at));
-                    match resident {
-                        Some(root) => {
-                            roots.last_mut().expect("saved root").active_session_id =
-                                root.active_session_id;
-                            summaries.push(root.summary);
-                        }
-                        None => summaries.push(saved_session_summary(info)),
-                    }
-                }
-                let mut resident_only = Vec::new();
-                for root in resident_by_file {
-                    roots.push(crate::rlm_roster::RosterWalkRoot {
-                        session_file: root.session_file,
-                        active_session_id: root.active_session_id,
-                    });
-                    resident_only.push(root.summary);
-                }
-                match crate::rlm_roster::walk_passive_rlm_children(&ledger, &roots) {
-                    Ok(children) => {
-                        for child in &children {
-                            summaries.push(crate::rlm_roster::passive_child_summary(child));
-                        }
-                    }
-                    Err(error) => {
-                        return Err(anyhow!("Could not walk passive RLM children: {error:#}"));
-                    }
-                }
-                summaries.append(&mut resident_only);
-                Ok(summaries)
+            let scan = tokio::task::spawn_blocking(move || {
+                super::known_sessions::scan_known_sessions(&roots, cwd.as_deref())
             });
-            match scan.await {
-                Ok(Ok(summaries)) => summaries,
-                Ok(Err(message)) => {
-                    let message = message.to_string();
-                    self.log_line(&message);
-                    return response_failure(Some(&command_id), &type_name, &message, None);
-                }
+            let known = match scan.await {
+                Ok(known) => known,
                 Err(error) => {
                     return response_failure(
                         Some(&command_id),
@@ -507,7 +490,75 @@ impl Supervisor {
                         None,
                     );
                 }
+            };
+            for warning in &known.warnings {
+                self.log_line(warning);
             }
+            if let Some(message) = known.walk_errors.first() {
+                self.log_line(message);
+                return response_failure(Some(&command_id), &type_name, message, None);
+            }
+            let usage = Arc::clone(&self.usage_ledger);
+            let stamp = tokio::task::spawn_blocking(move || {
+                let mut moved = Vec::new();
+                // A resident row keeps its live summary (its index); a family
+                // that ran without this supervisor reconciles before its row
+                // is stamped.
+                let saved: Vec<Result<Value, usize>> = known
+                    .saved
+                    .iter()
+                    .map(|(info, resident)| {
+                        if let Some(index) = resident {
+                            return Err(*index);
+                        }
+                        match usage.reconcile_family(&info.path) {
+                            Ok(sessions) => moved.extend(sessions),
+                            Err(error) => {
+                                eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}");
+                            }
+                        }
+                        Ok(saved_session_summary(info, &usage))
+                    })
+                    .collect();
+                let children: Vec<Value> = known
+                    .children
+                    .iter()
+                    .map(|child| {
+                        let mut summary = crate::rlm_roster::passive_child_summary(child);
+                        if let Some(object) = summary.as_object_mut() {
+                            usage.stamp(object, &child.info.path);
+                        }
+                        summary
+                    })
+                    .collect();
+                (known.resident_only, saved, children, moved)
+            });
+            let (resident_only, saved, children, moved) = match stamp.await {
+                Ok(stamped) => stamped,
+                Err(error) => {
+                    return response_failure(
+                        Some(&command_id),
+                        &type_name,
+                        &format!("the saved-session scan failed: {error}"),
+                        None,
+                    );
+                }
+            };
+            // The reconciled families' roster rows follow the ledger.
+            self.push_spend(&moved);
+            let mut summaries: Vec<Value> = saved
+                .into_iter()
+                .map(|row| {
+                    row.unwrap_or_else(|index| std::mem::take(&mut resident_summaries[index]))
+                })
+                .collect();
+            summaries.extend(children);
+            summaries.extend(
+                resident_only
+                    .into_iter()
+                    .map(|index| std::mem::take(&mut resident_summaries[index])),
+            );
+            summaries
         } else {
             // Live residents of this supervisor.
             let residents = self.registry.list().await;
@@ -532,12 +583,64 @@ impl Supervisor {
                 RouteAdmission::SupervisorInternal,
             )
             .await;
-        match response {
-            Ok(response) if response.success => response
-                .data
-                .unwrap_or_else(|| offline_summary(&resident.worker_id)),
-            _ => offline_summary(&resident.worker_id),
+        if let Some(mut summary) = response
+            .ok()
+            .filter(|response| response.success)
+            .and_then(|response| response.data)
+        {
+            let file = summary
+                .get("sessionFile")
+                .and_then(Value::as_str)
+                .filter(|file| !file.is_empty())
+                .map(PathBuf::from);
+            if let Some(file) = file {
+                // A worker that sends no usage reports (an older binary kept
+                // across an update, a scripted harness engine) reconciles on
+                // a usage-row counter mismatch.
+                let ledger = Arc::clone(&self.usage_ledger);
+                let reconcile_file = file.clone();
+                match tokio::task::spawn_blocking(move || ledger.reconcile(&reconcile_file)).await {
+                    Ok(Ok(moved)) => self.push_spend(&moved),
+                    Ok(Err(error)) => {
+                        self.log_line(&format!("usage ledger reconcile failed: {error:#}"));
+                    }
+                    Err(error) => self.log_line(&format!("usage ledger reconcile failed: {error}")),
+                }
+                if let Some(object) = summary.as_object_mut() {
+                    self.usage_ledger.stamp(object, &file);
+                }
+            }
+            return summary;
         }
+        let root_active_session_id = resident
+            .descriptor
+            .lock()
+            .await
+            .root_active_session_id
+            .clone();
+        let roster = self
+            .roster
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut summary = offline_summary(&resident.worker_id);
+        // A failed live pull loses activity, not the supervisor's trusted family
+        // binding. Never borrow identity from a row now owned by another worker.
+        if let Some(entry) = roster
+            .by_active_session_id(&root_active_session_id)
+            .filter(|entry| entry.worker_id.as_deref() == Some(resident.worker_id.as_str()))
+        {
+            for key in [
+                "parentActiveSessionId",
+                "parentSessionId",
+                "parentSessionPath",
+                "sessionName",
+            ] {
+                if let Some(value) = entry.summary.get(key) {
+                    summary[key] = value.clone();
+                }
+            }
+        }
+        summary
     }
 
     async fn worker_summaries(self: &Arc<Self>, residents: &[Arc<ResidentWorker>]) -> Vec<Value> {
@@ -586,7 +689,9 @@ impl Supervisor {
             Some(DaemonSessionLifecycle::ClientOwned) => Some(client_id),
             _ => None,
         };
-        let (resident, create_summary) = self.launch_worker(command, owner_client_id).await?;
+        let (resident, create_summary) = self
+            .launch_worker(command, owner_client_id, RosterFamilySeedOwner::Create)
+            .await?;
         // The single-flight stays held through the spawn admission below: an admission
         // failure tears the resident down, and a concurrent open that had just reused it
         // would hold a summary for a gone worker. The ledger is the only topology store.
@@ -599,9 +704,7 @@ impl Supervisor {
             let _ = self.stop_worker(&resident).await;
             return Err(error);
         }
-        // The admission settled: the single-flight may release (a
-        // concurrent open's classification now finds a durable resident).
-        drop(opening_guard);
+        // Keep concurrent opens behind the first family's edge-only seed.
         // Prefer a fresh get_state, but a degraded one falls back to the authoritative
         // create summary instead of failing the spawn.
         let summary = match self
@@ -623,19 +726,17 @@ impl Supervisor {
         // write (its counter raises the resident's stale-delta watermark).
         self.write_roster_summary_for_resident(&resident, &summary)
             .await;
-        // The new root's passive family renders immediately from the ledger edges, then
-        // one bounded background hydration fills each seeded row's display fields. The root
-        // is the CREATE response's session file (a mid-replay get_state must not skip it).
         if let Some(root) = summary
             .get("sessionFile")
             .and_then(Value::as_str)
             .or_else(|| create_summary.get("sessionFile").and_then(Value::as_str))
         {
-            let seeded = self.seed_roster_family_edges(Path::new(&root)).await;
+            let seeded = self.seed_roster_family_edges(Path::new(root)).await;
             if !seeded.is_empty() {
-                self.spawn_seeded_hydration(seeded);
+                drop(self.spawn_seeded_hydration(seeded));
             }
         }
+        drop(opening_guard);
         Ok(summary)
     }
 
@@ -711,14 +812,10 @@ impl Supervisor {
     }
 }
 
-/// One resident's roster identity for the `list --all` merge.
-struct ResidentRoot {
-    session_file: PathBuf,
-    summary: Value,
-    active_session_id: Option<String>,
-}
-
-pub(super) fn saved_session_summary(info: &crate::session_store::SessionInfo) -> Value {
+pub(super) fn saved_session_summary(
+    info: &crate::session_store::SessionInfo,
+    usage: &crate::usage_ledger::UsageLedger,
+) -> Value {
     let mut row = json!({
         "id": info.id,
         // TS `inactiveLifecycleForSession`: archived/crash markers stay archived;
@@ -759,13 +856,9 @@ pub(super) fn saved_session_summary(info: &crate::session_store::SessionInfo) ->
             object.insert("thinkingLevel".to_string(), json!(level));
         }
     }
-    // TS `summaryForInactiveSession` publishes the scan's own-usage summary:
-    // the roster record reads it before the saved catalog row's (own cost
-    // `daemon.usage ?? saved.usage`), so rollups never double count.
-    if let Some(usage) = &info.usage {
-        if let Some(object) = row.as_object_mut() {
-            object.insert("usage".to_string(), json!(usage));
-        }
+    // The usage ledger's own and total spend (total = own + every descendant's).
+    if let Some(object) = row.as_object_mut() {
+        usage.stamp(object, &info.path);
     }
     row
 }
@@ -786,7 +879,42 @@ fn offline_summary(worker_id: &str) -> Value {
     })
 }
 
-pub(super) fn saved_session_row(info: &crate::session_store::SessionInfo) -> Value {
+/// Read one session's stored factory specs (its local harness store's factory entries) into a
+/// listing's map: a listing reads each store once, and only sessions holding specs get an entry.
+fn count_factory_specs(
+    info: &crate::session_store::SessionInfo,
+    factory_specs: &mut std::collections::HashMap<String, usize>,
+) {
+    let specs = crate::scheduled_jobs::session_artifact_dir(&info.path, &info.id)
+        .map_or(0, |dir| {
+            crate::factory_activity::stored_factory_spec_count(&dir)
+        });
+    if specs > 0 {
+        factory_specs.insert(info.id.clone(), specs);
+    }
+}
+
+/// The sessions' stored factory specs, read off the async executor.
+pub(super) async fn stored_factory_specs(
+    infos: Vec<crate::session_store::SessionInfo>,
+) -> Result<std::collections::HashMap<String, usize>> {
+    tokio::task::spawn_blocking(move || {
+        let mut factory_specs = std::collections::HashMap::new();
+        for info in &infos {
+            count_factory_specs(info, &mut factory_specs);
+        }
+        factory_specs
+    })
+    .await
+    .map_err(|error| anyhow!("saved-session factory spec reader failed: {error}"))
+}
+
+pub(super) fn saved_session_row(
+    info: &crate::session_store::SessionInfo,
+    persistent_shells: &std::collections::HashMap<String, Vec<Value>>,
+    factory_specs: &std::collections::HashMap<String, usize>,
+    usage: &crate::usage_ledger::UsageLedger,
+) -> Value {
     let mut row = json!({
         "path": info.path.to_string_lossy(),
         "id": info.id,
@@ -796,9 +924,6 @@ pub(super) fn saved_session_row(info: &crate::session_store::SessionInfo) -> Val
         "modified": info.modified,
         "messageCount": info.message_count,
         "firstMessage": info.first_message,
-        // The scan's capped transcript corpus (TS `allMessagesText`): the
-        // agents-view full-transcript search field.
-        "allMessagesText": info.all_messages_text,
         "state": info.state.as_ref().map(|state| json!({ "status": state })),
     });
     let object = row.as_object_mut().expect("row object");
@@ -814,22 +939,20 @@ pub(super) fn saved_session_row(info: &crate::session_store::SessionInfo) -> Val
             json!({ "provider": provider, "modelId": model_id }),
         );
     }
-    // TS `serializeSavedSessionInfo` publishes the scan's own-usage summary:
-    // the spend columns and the archived-row keep-condition read
-    // `saved.usage.cost`, so rollups never double count.
-    if let Some(usage) = &info.usage {
-        object.insert("usage".to_string(), json!(usage));
-    }
-    // TS #2506 `serializeSavedSessionInfo`'s optional `deletedDescendantUsage`: the
-    // recursive spend of tombstoned descendants — the deleted child keeps no row anywhere,
-    // its spend bills here exactly once.
-    if let Some(deleted) = &info.deleted_descendant_usage {
-        object.insert("deletedDescendantUsage".to_string(), json!(deleted));
-    }
+    usage.stamp(object, &info.path);
     // The persisted thinking level rides the catalog row too: the TUI merges it into
     // live summaries that lack one.
     if let Some(level) = &info.thinking_level {
         object.insert("thinkingLevel".to_string(), json!(level));
+    }
+    // Persistent `bash()` shells outlive the session's kernel: an inactive row still
+    // shows the live ones (kernel activity row shape). Its stored factory specs are
+    // durable harness entries, readable without a kernel too.
+    if let Some(shells) = persistent_shells.get(&info.id) {
+        object.insert("persistentShells".to_string(), json!(shells));
+    }
+    if let Some(specs) = factory_specs.get(&info.id) {
+        object.insert("factorySpecs".to_string(), json!(specs));
     }
     row
 }
@@ -875,14 +998,18 @@ mod tests {
     ) -> tokio::sync::mpsc::Receiver<WorkerRequest> {
         let (cmd_tx, cmd_rx) =
             tokio::sync::mpsc::channel::<WorkerRequest>(WORKER_INFLIGHT_CAPACITY);
-        *resident.cmd_tx.lock().await = Some(cmd_tx);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
         cmd_rx
     }
 
     async fn responsive_worker(resident: &Arc<ResidentWorker>, state: Value) {
         let (cmd_tx, mut cmd_rx) =
             tokio::sync::mpsc::channel::<WorkerRequest>(WORKER_INFLIGHT_CAPACITY);
-        *resident.cmd_tx.lock().await = Some(cmd_tx);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
         let responder = Arc::clone(resident);
         tokio::spawn(async move {
             while let Some(request) = cmd_rx.recv().await {
@@ -952,6 +1079,42 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_millis(ROUTE_TIMEOUT_MS),
             "one wedged resident held the list for {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_degraded_summary_keeps_only_its_own_workers_family_binding() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(supervisor(dir.path()));
+        let resident = resident("sibling", None);
+        resident.descriptor.lock().await.root_active_session_id = "sibling".to_string();
+        let _requests = wedged_worker(&resident).await;
+        let binding = json!({
+            "activeSessionId": "sibling", "sessionId": "session-sibling",
+            "sessionName": "sibling-name", "parentActiveSessionId": "parent",
+            "parentSessionId": "session-parent", "parentSessionPath": "/parent.jsonl",
+        });
+        supervisor
+            .roster
+            .lock()
+            .unwrap()
+            .write_summary(binding.clone(), Some("sibling"), None);
+        let summary = supervisor.worker_summary(&resident).await;
+        let mut expected = offline_summary("sibling");
+        expected["sessionName"] = binding["sessionName"].clone();
+        expected["parentActiveSessionId"] = binding["parentActiveSessionId"].clone();
+        expected["parentSessionId"] = binding["parentSessionId"].clone();
+        expected["parentSessionPath"] = binding["parentSessionPath"].clone();
+        assert_eq!(summary, expected);
+
+        supervisor
+            .roster
+            .lock()
+            .unwrap()
+            .write_summary(binding, Some("replacement"), None);
+        assert_eq!(
+            supervisor.worker_summary(&resident).await,
+            offline_summary("sibling")
         );
     }
 

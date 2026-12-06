@@ -20,7 +20,7 @@ pub use manager::{
     ProgressAction, ProgressEvent, ProgressEventKind, UserOrProject,
 };
 pub use resolve::{
-    MetadataSource, MissingSourceAction, PathMetadata, ResolvedPaths, ResolvedResource,
+    DisabledBy, MetadataSource, MissingSourceAction, PathMetadata, ResolvedPaths, ResolvedResource,
     ResourceOrigin, ResourceType,
 };
 pub use source::{parse_git_url, GitSource, LocalSource, NpmSource, ParsedSource, SourceScope};
@@ -36,9 +36,7 @@ pub(crate) use npm::NETWORK_TIMEOUT_MS;
 
 /// True when `PI_OFFLINE` disables all package network operations.
 pub(crate) fn is_offline_mode_enabled() -> bool {
-    std::env::var("PI_OFFLINE").is_ok_and(|value| {
-        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-    })
+    pa_models::offline::is_catalog_offline()
 }
 
 /// The package directory: `PI_PACKAGE_DIR` wins (matching the TS
@@ -74,10 +72,34 @@ pub fn exe_dir_of(exe: &std::path::Path) -> Option<PathBuf> {
     resolved.parent().map(std::path::Path::to_path_buf)
 }
 
-/// The bundled docs directory (TS `getDocsPath`): `<package dir>/docs`.
+/// The shipped README file (`<package dir>/README.md`): the top-level
+/// documentation file carried in `RELEASE_ASSETS`. Falls back to the
+/// workspace `README.md` in source checkouts when `PI_PACKAGE_DIR` is unset
+/// and no `README.md` sits beside the executable.
 #[must_use]
-pub fn docs_path() -> PathBuf {
-    package_dir().join("docs")
+pub fn readme_path() -> PathBuf {
+    let explicit_package_dir = std::env::var("PI_PACKAGE_DIR").is_ok_and(|value| !value.is_empty());
+    resolve_readme_path(
+        &package_dir(),
+        (!explicit_package_dir).then(source_checkout_root).flatten(),
+    )
+}
+
+fn resolve_readme_path(
+    package_dir: &std::path::Path,
+    fallback_root: Option<&std::path::Path>,
+) -> PathBuf {
+    let packaged = package_dir.join("README.md");
+    if packaged.is_file() {
+        return packaged;
+    }
+    if let Some(root) = fallback_root {
+        let source_checkout = root.join("README.md");
+        if source_checkout.is_file() {
+            return source_checkout;
+        }
+    }
+    packaged
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -112,7 +134,8 @@ pub(crate) fn source_checkout_root() -> Option<&'static std::path::Path> {
 /// `getBundledSkillsDir`): `skills/` next to the executable (the packaged
 /// layout), falling back to the workspace `skills/` for source checkouts
 /// (TS keeps built-in skills at the package root next to `src/`).
-pub(crate) fn get_bundled_skills_dir() -> PathBuf {
+#[must_use]
+pub fn get_bundled_skills_dir() -> PathBuf {
     let packaged = package_dir().join("skills");
     if packaged.is_dir() {
         return packaged;
